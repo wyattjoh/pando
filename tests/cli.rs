@@ -10333,7 +10333,6 @@ fn seed_worktreeinclude(worktree: &Path) {
 #[test]
 fn create_copies_ignored_files_selected_by_worktreeinclude() {
     let repo = Repository::new();
-    let supports_clone = volume_supports_clone(repo.temp.path());
     seed_worktreeinclude(&repo.main);
     let root = repo.temp.path().join("created");
     let xdg = config_home_with_root(&root);
@@ -10352,23 +10351,17 @@ fn create_copies_ignored_files_selected_by_worktreeinclude() {
     );
     let stderr = String::from_utf8(output.stderr).unwrap();
     assert!(
-        stderr.contains("copied 1 file from .worktreeinclude"),
+        stderr.contains("copied 2 files from .worktreeinclude"),
         "{stderr}"
     );
     assert_eq!(
         fs::read_to_string(destination.join(".env.local")).unwrap(),
         "TOKEN=abc\n"
     );
-    if supports_clone {
-        assert!(stderr.contains("cloned config"), "{stderr}");
-        assert_eq!(
-            fs::read_to_string(destination.join("config/local.yaml")).unwrap(),
-            "debug: true\n"
-        );
-    } else {
-        assert!(!destination.join("config/local.yaml").exists());
-        assert!(stderr.contains("Skipped cloning config"), "{stderr}");
-    }
+    assert_eq!(
+        fs::read_to_string(destination.join("config/local.yaml")).unwrap(),
+        "debug: true\n"
+    );
     assert!(!destination.join("secret.key").exists());
     assert!(!destination.join("not-ignored.txt").exists());
 }
@@ -10506,6 +10499,77 @@ fn many_selected_files_are_checked_without_expanding_git_argv() {
 }
 
 #[test]
+fn nonignored_selected_directories_are_not_copied_or_reported() {
+    let repo = Repository::new();
+    fs::write(repo.main.join(".gitignore"), "ignored/\n").unwrap();
+    fs::write(repo.main.join(".worktreeinclude"), "notignored/\n").unwrap();
+    fs::create_dir_all(repo.main.join("notignored")).unwrap();
+    fs::write(repo.main.join("notignored/marker"), "keep local only\n").unwrap();
+    let root = repo.temp.path().join("created");
+    let xdg = config_home_with_root(&root);
+
+    let output = create_command(
+        &repo,
+        &xdg,
+        &["create", "topic/nonignored", "--output", "json"],
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let value = assert_json_pure(&output);
+    let effect = value["effects"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|effect| effect["action"] == "copy_included_files")
+        .unwrap();
+    assert_eq!(effect["details"]["copied"], 0);
+    assert_eq!(effect["details"]["cloned"], serde_json::json!([]));
+    assert_eq!(effect["details"]["skipped"], serde_json::json!([]));
+    assert!(!root.join("topic/nonignored/notignored").exists());
+}
+
+#[test]
+fn partial_ignored_directory_copies_only_ignored_files() {
+    let repo = Repository::new();
+    fs::write(repo.main.join(".gitignore"), "cache/*\n!cache/unignored/\n").unwrap();
+    fs::write(repo.main.join(".worktreeinclude"), "cache/\n").unwrap();
+    fs::create_dir_all(repo.main.join("cache/unignored")).unwrap();
+    fs::write(repo.main.join("cache/ignored.env"), "selected\n").unwrap();
+    fs::write(repo.main.join("cache/unignored/marker"), "not ignored\n").unwrap();
+    let root = repo.temp.path().join("created");
+    let xdg = config_home_with_root(&root);
+
+    let output = create_command(
+        &repo,
+        &xdg,
+        &["create", "topic/partial-ignored", "--output", "json"],
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let value = assert_json_pure(&output);
+    let effect = value["effects"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|effect| effect["action"] == "copy_included_files")
+        .unwrap();
+    assert_eq!(effect["details"]["copied"], 1);
+    assert_eq!(effect["details"]["cloned"], serde_json::json!([]));
+    assert_eq!(effect["details"]["skipped"], serde_json::json!([]));
+    assert_eq!(
+        fs::read_to_string(root.join("topic/partial-ignored/cache/ignored.env")).unwrap(),
+        "selected\n"
+    );
+    assert!(!root.join("topic/partial-ignored/cache/unignored").exists());
+}
+
+#[test]
 fn create_excludes_nested_repositories_inside_included_directories() {
     let repo = Repository::new();
     fs::write(repo.main.join(".gitignore"), "vendor/other-repository/\n").unwrap();
@@ -10552,6 +10616,62 @@ fn create_excludes_nested_repositories_inside_included_directories() {
     assert_eq!(effect["details"]["skipped"], serde_json::json!([]));
     let destination = root.join("topic/nested-repo/vendor/other-repository");
     assert!(!destination.exists());
+}
+
+#[test]
+fn wholly_ignored_selected_parent_does_not_clone_a_nested_repository() {
+    let repo = Repository::new();
+    fs::write(repo.main.join(".gitignore"), "vendor/\n").unwrap();
+    fs::write(repo.main.join(".worktreeinclude"), "vendor/\n").unwrap();
+    let nested = repo.main.join("vendor/nested-repository");
+    fs::create_dir_all(&nested).unwrap();
+    git(&nested, ["init"]);
+    git(&nested, ["config", "user.email", "test@example.com"]);
+    git(&nested, ["config", "user.name", "Test"]);
+    fs::write(nested.join("nested.txt"), "do not copy\n").unwrap();
+    git(&nested, ["add", "nested.txt"]);
+    git(&nested, ["commit", "-m", "nested repository"]);
+    let selection = git_output(
+        &repo.main,
+        [
+            "ls-files",
+            "-z",
+            "--others",
+            "--ignored",
+            "--directory",
+            "--exclude-from",
+            ".worktreeinclude",
+        ],
+    );
+    assert!(selection.contains("vendor/"), "selection: {selection:?}");
+    let root = repo.temp.path().join("created");
+    let xdg = config_home_with_root(&root);
+
+    let output = create_command(
+        &repo,
+        &xdg,
+        &["create", "topic/nested-parent", "--output", "json"],
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let value = assert_json_pure(&output);
+    let effect = value["effects"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|effect| effect["action"] == "copy_included_files")
+        .unwrap();
+    assert_eq!(effect["details"]["copied"], 0);
+    assert_eq!(effect["details"]["cloned"], serde_json::json!([]));
+    assert_eq!(effect["details"]["skipped"], serde_json::json!([]));
+    let copied_parent = root.join("topic/nested-parent/vendor");
+    let copied_nested_repo = copied_parent.join("nested-repository");
+    assert!(!copied_parent.exists());
+    assert!(!copied_nested_repo.join(".git").exists());
+    assert!(!copied_nested_repo.join("nested.txt").exists());
 }
 
 #[test]
@@ -10843,7 +10963,6 @@ fn create_skips_worktreeinclude_when_configuration_disables_it() {
 #[test]
 fn json_create_reports_the_copy_included_files_effect() {
     let repo = Repository::new();
-    let supports_clone = volume_supports_clone(repo.temp.path());
     seed_worktreeinclude(&repo.main);
     let root = repo.temp.path().join("created");
     let xdg = config_home_with_root(&root);
@@ -10867,30 +10986,17 @@ fn json_create_reports_the_copy_included_files_effect() {
     let value = assert_json_pure(&execute);
     assert_eq!(value["effects"][2]["action"], "copy_included_files");
     assert_eq!(value["effects"][2]["completed"], true);
-    assert_eq!(value["effects"][2]["details"]["copied"], 1);
-    if supports_clone {
-        assert!(
-            value["effects"][2]["details"]["cloned"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|path| path["value"] == "config")
-        );
-        assert_eq!(
-            value["effects"][2]["details"]["skipped"],
-            serde_json::json!([])
-        );
-    } else {
-        assert_eq!(
-            value["effects"][2]["details"]["cloned"],
-            serde_json::json!([])
-        );
-        assert_eq!(
-            value["effects"][2]["details"]["skipped"][0]["path"]["value"],
-            "config"
-        );
-    }
+    assert_eq!(value["effects"][2]["details"]["copied"], 2);
+    assert_eq!(
+        value["effects"][2]["details"]["cloned"],
+        serde_json::json!([])
+    );
+    assert_eq!(
+        value["effects"][2]["details"]["skipped"],
+        serde_json::json!([])
+    );
     assert!(root.join("topic/json/.env.local").exists());
+    assert!(root.join("topic/json/config/local.yaml").exists());
 }
 
 #[cfg(target_os = "macos")]

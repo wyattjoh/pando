@@ -1861,8 +1861,10 @@ fn included_candidates<'a>(cwd: &Path, listing: &'a [u8]) -> Vec<(&'a [u8], bool
             let directory = entry.ends_with(b"/");
             let path = entry.strip_suffix(b"/").unwrap_or(entry);
             let contains_git = directory && cwd.join(OsStr::from_bytes(path)).join(".git").exists();
-            (path != b".git" && !path.ends_with(b"/.git") && !contains_git)
-                .then_some((path, directory))
+            let contains_git_component = path
+                .split(|byte| *byte == b'/')
+                .any(|component| component == b".git");
+            (!contains_git_component && !contains_git).then_some((path, directory))
         })
         .collect();
     let roots: Vec<Vec<u8>> = candidates
@@ -1870,7 +1872,7 @@ fn included_candidates<'a>(cwd: &Path, listing: &'a [u8]) -> Vec<(&'a [u8], bool
         .filter(|(_, directory)| *directory)
         .map(|(path, _)| path.to_vec())
         .collect();
-    candidates
+    let mut candidates: Vec<_> = candidates
         .into_iter()
         .filter(|(path, directory)| {
             !roots.iter().any(|root| {
@@ -1879,7 +1881,10 @@ fn included_candidates<'a>(cwd: &Path, listing: &'a [u8]) -> Vec<(&'a [u8], bool
                     && (*directory || root.as_slice() != *path)
             })
         })
-        .collect()
+        .collect();
+    candidates.sort_by(|left, right| left.0.cmp(right.0).then_with(|| right.1.cmp(&left.1)));
+    candidates.dedup_by(|left, right| left.0 == right.0);
+    candidates
 }
 
 fn included_ignored_files(cwd: &Path, include_file: &Path) -> Result<Vec<IncludedPath>> {
@@ -1923,7 +1928,8 @@ fn included_ignored_files(cwd: &Path, include_file: &Path) -> Result<Vec<Include
         include_file,
         &directories,
     )?);
-    selected.sort_by(|left, right| left.0.cmp(&right.0));
+    selected.sort_by(|left, right| left.0.cmp(&right.0).then_with(|| right.1.cmp(&left.1)));
+    selected.dedup_by(|left, right| left.0 == right.0);
     Ok(selected
         .into_iter()
         .map(|(path, directory)| IncludedPath {
@@ -1969,15 +1975,37 @@ fn classify_include_directories(
     include_file: &Path,
     directories: &[&[u8]],
 ) -> Result<Vec<(Vec<u8>, bool)>> {
-    let mut selected = Vec::new();
-    for batch in directories.chunks(32) {
+    let ignored_directories = ignored_include_directories(cwd, directories)?;
+    let ignored_candidates: Vec<_> = directories
+        .iter()
+        .filter(|path| {
+            let mut path_with_slash = path.to_vec();
+            path_with_slash.push(b'/');
+            ignored_directories.contains(&path_with_slash)
+        })
+        .copied()
+        .collect();
+    let not_ignored_as_units = include_directory_contents(cwd, &ignored_candidates)?;
+    let mut selected: Vec<_> = ignored_candidates
+        .iter()
+        .filter(|path| !not_ignored_as_units.contains(**path))
+        .map(|path| (path.to_vec(), true))
+        .collect();
+    let fallback: Vec<_> = directories
+        .iter()
+        .filter(|path| {
+            let mut path_with_slash = path.to_vec();
+            path_with_slash.push(b'/');
+            !ignored_directories.contains(&path_with_slash) || not_ignored_as_units.contains(**path)
+        })
+        .copied()
+        .collect();
+    for batch in fallback.chunks(32) {
         let mut args = vec![
             OsString::from("ls-files"),
             OsString::from("-z"),
             OsString::from("--others"),
             OsString::from("--ignored"),
-            OsString::from("--directory"),
-            OsString::from("--exclude-standard"),
             OsString::from("--exclude-from"),
             include_file.as_os_str().to_owned(),
             OsString::from("--"),
@@ -1989,47 +2017,106 @@ fn classify_include_directories(
         }
         let output = GitProcess::new(cwd, args)
             .captured()
-            .context("failed to classify selected directories")?;
+            .context("failed to list selected files in nonignored directories")?;
         ensure_success(&output, "git ls-files")?;
-        append_classified_entries(batch, &output.stdout, &mut selected);
+        let files: Vec<Vec<u8>> = output
+            .stdout
+            .split(|byte| *byte == 0)
+            .filter(|entry| !entry.is_empty() && !entry.ends_with(b"/"))
+            .filter(|entry| {
+                !entry
+                    .split(|byte| *byte == b'/')
+                    .any(|component| component == b".git")
+            })
+            .map(<[u8]>::to_vec)
+            .collect();
+        let file_refs: Vec<_> = files.iter().map(Vec::as_slice).collect();
+        let actually_ignored = ignored_include_files(cwd, &file_refs)?;
+        selected.extend(
+            files
+                .into_iter()
+                .filter(|path| actually_ignored.contains(path))
+                .map(|path| (path, false)),
+        );
     }
     Ok(selected)
 }
 
-fn append_classified_entries(
-    candidates: &[&[u8]],
-    listing: &[u8],
-    selected: &mut Vec<(Vec<u8>, bool)>,
-) {
-    for candidate in candidates {
-        for entry in listing
+fn include_directory_contents(cwd: &Path, directories: &[&[u8]]) -> Result<BTreeSet<Vec<u8>>> {
+    let mut not_ignored_as_units = BTreeSet::new();
+    for batch in directories.chunks(32) {
+        let mut args = vec![
+            OsString::from("ls-files"),
+            OsString::from("-z"),
+            OsString::from("--cached"),
+            OsString::from("--others"),
+            OsString::from("--exclude-standard"),
+            OsString::from("--directory"),
+            OsString::from("--"),
+        ];
+        for candidate in batch {
+            let mut pathspec = b":(literal)".to_vec();
+            pathspec.extend_from_slice(candidate);
+            args.push(OsString::from_vec(pathspec));
+        }
+        let output = GitProcess::new(cwd, args)
+            .captured()
+            .context("failed to check whether selected directories are wholly ignored")?;
+        ensure_success(&output, "git ls-files")?;
+        for entry in output
+            .stdout
             .split(|byte| *byte == 0)
             .filter(|entry| !entry.is_empty())
         {
-            let directory = entry.ends_with(b"/");
             let path = entry.strip_suffix(b"/").unwrap_or(entry);
-            if path
-                .split(|byte| *byte == b'/')
-                .any(|component| component == b".git")
-            {
-                continue;
-            }
-            if path == *candidate {
-                selected.push((candidate.to_vec(), true));
-                continue;
-            }
-            let mut path_prefix = path.to_vec();
-            path_prefix.push(b'/');
-            if candidate.starts_with(&path_prefix) {
-                selected.push((candidate.to_vec(), true));
-            } else {
+            for candidate in batch {
                 let mut candidate_prefix = candidate.to_vec();
                 candidate_prefix.push(b'/');
-                if path.starts_with(&candidate_prefix) {
-                    selected.push((path.to_vec(), directory));
+                let mut path_prefix = path.to_vec();
+                path_prefix.push(b'/');
+                if path == *candidate
+                    || path.starts_with(&candidate_prefix)
+                    || candidate.starts_with(&path_prefix)
+                {
+                    not_ignored_as_units.insert(candidate.to_vec());
                 }
             }
         }
+    }
+    Ok(not_ignored_as_units)
+}
+
+fn ignored_include_directories(cwd: &Path, directories: &[&[u8]]) -> Result<BTreeSet<Vec<u8>>> {
+    if directories.is_empty() {
+        return Ok(BTreeSet::new());
+    }
+    let mut input = Vec::new();
+    for path in directories {
+        input.extend_from_slice(path);
+        input.extend_from_slice(b"/\0");
+    }
+    let output = GitProcess::new(cwd, ["check-ignore", "-z", "--stdin"]).piped(
+        input,
+        &PipedContexts {
+            start: "failed to start git check-ignore for directories",
+            open_input: "failed to open git check-ignore directory input",
+            write_input: "failed to write git check-ignore directory input",
+            writer_panicked: "git check-ignore directory input writer panicked",
+            await_output: "failed to read git check-ignore directory output",
+        },
+    )?;
+    match output.status.code() {
+        Some(0) => Ok(output
+            .stdout
+            .split(|byte| *byte == 0)
+            .filter(|entry| !entry.is_empty())
+            .map(<[u8]>::to_vec)
+            .collect()),
+        Some(1) => Ok(BTreeSet::new()),
+        _ => bail!(
+            "git check-ignore failed for selected directories: {}",
+            stderr_detail(&output)
+        ),
     }
 }
 

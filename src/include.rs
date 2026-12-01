@@ -41,7 +41,7 @@ pub(crate) struct CopyReport {
     pub(crate) absolute_path_warnings: Vec<PathBuf>,
 }
 
-#[derive(Clone, Copy, Debug, schemars::JsonSchema, serde::Serialize)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, schemars::JsonSchema, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum SkipReason {
     CloneUnsupported,
@@ -105,6 +105,16 @@ pub(crate) fn copy(
                 });
                 continue;
             }
+            // Atomic directory clones cannot omit embedded repositories. Inspect directory
+            // entries before cloning, without opening or copying leaf-file contents.
+            if contains_git_directory(&from).with_context(|| {
+                format!(
+                    "failed to inspect {} for nested repositories",
+                    from.display()
+                )
+            })? {
+                continue;
+            }
             if fs::symlink_metadata(&to).is_ok() {
                 report.skipped.push(Skipped {
                     path: crate::protocol::BytePath::path(&selection.path),
@@ -141,6 +151,22 @@ pub(crate) fn copy(
 enum CloneResult {
     Cloned,
     Skipped(SkipReason),
+}
+
+fn contains_git_directory(root: &Path) -> Result<bool> {
+    let mut pending = vec![root.to_path_buf()];
+    while let Some(directory) = pending.pop() {
+        for entry in fs::read_dir(directory)? {
+            let entry = entry?;
+            if entry.file_name() == ".git" {
+                return Ok(true);
+            }
+            if entry.file_type()?.is_dir() {
+                pending.push(entry.path());
+            }
+        }
+    }
+    Ok(false)
 }
 
 fn clone_directory(source: &Path, destination: &Path) -> Result<CloneResult> {
