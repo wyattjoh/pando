@@ -99,6 +99,11 @@ pub struct NextStep {
     pub invocation: Value,
 }
 
+/// Quotes one literal argument in a human-facing shell command.
+pub(crate) fn shell_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\\''"))
+}
+
 /// A reproducible command invocation attached to a recovery action.
 #[derive(Clone, Debug, Deserialize, JsonSchema, Serialize)]
 #[serde(deny_unknown_fields)]

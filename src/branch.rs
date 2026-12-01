@@ -7,8 +7,11 @@ use anyhow::{Context, Result, bail};
 use crate::{
     BaseMode, Worktree,
     config::GenerationSource,
-    git::{self, BaseRef, HistoryObservation, NewBranchBase, PushPlan, Repository, StartOrigin},
-    worktree_for_branch,
+    git::{
+        self, BaseRef, BranchParent, HistoryObservation, NewBranchBase, PushPlan, Repository,
+        StartOrigin,
+    },
+    protocol, worktree_for_branch,
 };
 
 /// The first matching branch category in Pando's resolution order.
@@ -39,6 +42,7 @@ pub(crate) struct Snapshot<'repository> {
     remotes: Vec<String>,
     remote_urls: HashMap<String, String>,
     upstreams: HashMap<String, String>,
+    parents: HashMap<String, BranchParent>,
 }
 
 impl<'repository> Snapshot<'repository> {
@@ -77,6 +81,7 @@ impl<'repository> Snapshot<'repository> {
             remotes: facts.remotes,
             remote_urls: facts.remote_urls,
             upstreams: facts.upstreams,
+            parents: facts.parents,
         })
     }
 
@@ -137,18 +142,40 @@ impl<'repository> Snapshot<'repository> {
             .context("no target branch is configured and no fallback branch exists; configure worktrees.target-branch or create main/master")
     }
 
+    /// Reports the parent name for diagnostics, even if an explicit target bypasses it.
+    pub(crate) fn parent_branch(&self, topic: &str) -> Option<&str> {
+        self.parents.get(topic).map(|record| record.branch.as_str())
+    }
+
     /// Selects a target name and reports where it came from, before command-specific validation.
     pub(crate) fn select_target(
         &self,
         requested: Option<&str>,
-        parent: Option<&str>,
+        topic: &str,
         configured: Option<&str>,
         config_source: Option<GenerationSource>,
-    ) -> Result<TargetSelection> {
+    ) -> Result<TargetSelection, TargetError> {
         let (selection, source) = if let Some(branch) = requested {
             (Some(branch), TargetSource::Argument)
-        } else if let Some(branch) = parent {
-            (Some(branch), TargetSource::Parent)
+        } else if let Some(record) = self.parents.get(topic) {
+            let parent = record.branch.as_str();
+            let reason = if record.tip.is_none() {
+                Some("has no valid pinned tip")
+            } else if self.local_commit(parent).is_none() {
+                Some("does not exist as a local branch")
+            } else if parent == topic {
+                Some("names the topic itself")
+            } else {
+                None
+            };
+            if let Some(reason) = reason {
+                return Err(TargetError::ParentUnavailable(ParentUnavailable {
+                    parent: parent.to_owned(),
+                    topic: topic.to_owned(),
+                    reason,
+                }));
+            }
+            (Some(parent), TargetSource::Parent)
         } else {
             (
                 configured,
@@ -161,7 +188,7 @@ impl<'repository> Snapshot<'repository> {
             )
         };
         Ok(TargetSelection {
-            branch: self.target(selection)?,
+            branch: self.target(selection).map_err(TargetError::Invalid)?,
             source,
         })
     }
@@ -170,17 +197,18 @@ impl<'repository> Snapshot<'repository> {
     pub(crate) fn merge_target(
         &self,
         requested: Option<&str>,
-        parent: Option<&str>,
+        topic: &str,
         configured: Option<&str>,
         config_source: Option<GenerationSource>,
-    ) -> Result<MergeTarget> {
+    ) -> Result<MergeTarget, TargetError> {
         let TargetSelection { branch, source } =
-            self.select_target(requested, parent, configured, config_source)?;
+            self.select_target(requested, topic, configured, config_source)?;
         let target_commit = self
             .local_commits
             .get(&branch)
             .cloned()
-            .with_context(|| format!("target branch {branch:?} does not exist locally"))?;
+            .with_context(|| format!("target branch {branch:?} does not exist locally"))
+            .map_err(TargetError::Invalid)?;
         Ok(MergeTarget {
             branch,
             source,
@@ -314,14 +342,22 @@ impl<'repository> Snapshot<'repository> {
     }
 
     fn classify_start(&self, spec: &str) -> StartOrigin {
-        if self.local_commit(spec).is_some() {
-            return StartOrigin::LocalBranch(spec.to_owned());
+        if let Some(branch) = spec.strip_prefix("refs/heads/") {
+            if self.local_commit(branch).is_some() {
+                return StartOrigin::LocalBranch(branch.to_owned());
+            }
+            return StartOrigin::Revision(spec.to_owned());
         }
+        // A configured remote prefix denotes a tracking ref even if a local
+        // branch shares the short name. refs/heads/ explicitly selects the latter.
         if let Some((remote, branch)) = configured_remote(&self.remotes, spec) {
             return StartOrigin::RemoteTracking(BaseRef {
                 remote: remote.into(),
                 branch: branch.into(),
             });
+        }
+        if spec != "HEAD" && self.local_commit(spec).is_some() {
+            return StartOrigin::LocalBranch(spec.to_owned());
         }
         StartOrigin::Revision(spec.to_owned())
     }
@@ -348,6 +384,33 @@ fn configured_remote<'a>(remotes: &'a [String], spec: &'a str) -> Option<(&'a st
             (!branch.is_empty()).then_some((remote.as_str(), branch))
         })
         .max_by_key(|(remote, _)| remote.len())
+}
+
+#[derive(Debug)]
+pub(crate) enum TargetError {
+    Invalid(anyhow::Error),
+    ParentUnavailable(ParentUnavailable),
+}
+
+#[derive(Debug)]
+pub(crate) struct ParentUnavailable {
+    parent: String,
+    topic: String,
+    reason: &'static str,
+}
+
+impl ParentUnavailable {
+    pub(crate) fn message(&self, override_flag: &str) -> String {
+        let [tip_key, parent_key] = git::branch_parent_config_keys(&self.topic);
+        format!(
+            "recorded parent {:?} for branch {:?} {}; use {override_flag} <branch> to override it or unset the record with git config --local --unset-all {}; git config --local --unset-all {}",
+            self.parent,
+            self.topic,
+            self.reason,
+            protocol::shell_quote(&parent_key),
+            protocol::shell_quote(&tip_key),
+        )
+    }
 }
 
 /// Selected target name and its source, shared by merge and pull requests.
@@ -461,7 +524,8 @@ mod tests {
     use tempfile::TempDir;
 
     use super::{
-        BaseResolution, Classification, FetchIntent, PushResolution, Snapshot, TargetSource,
+        BaseResolution, Classification, FetchIntent, PushResolution, Snapshot, TargetError,
+        TargetSource,
     };
     use crate::{
         BaseMode, Condition, Worktree, WorktreeKind, config::GenerationSource,
@@ -555,47 +619,107 @@ mod tests {
 
     #[test]
     fn target_selection_orders_argument_parent_configuration_and_fallback() {
+        use GenerationSource::{Global, Local, Shared};
+        use TargetSource::{Argument, Fallback, Parent};
+
         let directory = repository();
-        for branch in ["explicit", "parent", "configured"] {
+        for branch in ["explicit", "parent", "configured", "default"] {
             run(directory.path(), &["branch", branch]);
         }
+        let tip = "1234567890abcdef1234567890abcdef12345678";
+        for (key, value) in [
+            ("branch.child.pando-parent-tip", tip),
+            ("branch.child.pando-parent", "parent"),
+            ("branch.missing.pando-parent-tip", tip),
+            ("branch.missing.pando-parent", "deleted"),
+            ("branch.incomplete.pando-parent", "parent"),
+            ("branch.tip-only.pando-parent-tip", tip),
+        ] {
+            run(directory.path(), &["config", "--local", key, value]);
+        }
+        run(
+            directory.path(),
+            &["update-ref", "refs/remotes/origin/default", "HEAD"],
+        );
+        run(
+            directory.path(),
+            &[
+                "symbolic-ref",
+                "refs/remotes/origin/HEAD",
+                "refs/remotes/origin/default",
+            ],
+        );
         let repository = RepositoryObservation::new(directory.path())
             .repository()
             .unwrap();
         let snapshot = Snapshot::observe(&repository).unwrap();
-        for (argument, parent, config, config_source, expected, source) in [
+        for (argument, topic, configured, expected, source) in [
+            (Some("explicit"), "child", Some(Local), "explicit", Argument),
             (
                 Some("explicit"),
-                Some("parent"),
-                Some("configured"),
-                Some(GenerationSource::Local),
+                "missing",
+                Some(Shared),
                 "explicit",
-                TargetSource::Argument,
+                Argument,
+            ),
+            (
+                Some("explicit"),
+                "incomplete",
+                Some(Global),
+                "explicit",
+                Argument,
+            ),
+            (None, "child", Some(Local), "parent", Parent),
+            (
+                None,
+                "unrecorded",
+                Some(Local),
+                "configured",
+                TargetSource::Local,
             ),
             (
                 None,
-                Some("parent"),
-                Some("configured"),
-                Some(GenerationSource::Shared),
-                "parent",
-                TargetSource::Parent,
+                "unrecorded",
+                Some(Shared),
+                "configured",
+                TargetSource::Shared,
             ),
             (
                 None,
-                None,
-                Some("configured"),
-                Some(GenerationSource::Global),
+                "unrecorded",
+                Some(Global),
                 "configured",
                 TargetSource::Global,
             ),
-            (None, None, None, None, "main", TargetSource::Fallback),
+            (None, "unrecorded", None, "default", Fallback),
+            (None, "tip-only", None, "default", Fallback),
         ] {
             let target = snapshot
-                .merge_target(argument, parent, config, config_source)
+                .merge_target(
+                    argument,
+                    topic,
+                    configured.map(|_| "configured"),
+                    configured,
+                )
                 .unwrap();
             assert_eq!(target.branch, expected);
             assert_eq!(target.source, source);
         }
+        for broken in ["missing", "incomplete"] {
+            assert!(matches!(
+                snapshot.select_target(
+                    None,
+                    broken,
+                    Some("configured"),
+                    Some(GenerationSource::Local)
+                ),
+                Err(TargetError::ParentUnavailable(_))
+            ));
+        }
+        assert!(matches!(
+            snapshot.merge_target(Some("nonlocal"), "child", None, None),
+            Err(TargetError::Invalid(_))
+        ));
     }
 
     #[test]

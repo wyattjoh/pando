@@ -156,6 +156,9 @@ fn plan_dry_run(branch: &str, intent: Intent, from: Option<&str>, fetch: bool) -
                     "Would fetch {base_ref} before branching; no changes made."
                 ))?;
             }
+            if let Some(parent) = facts.parent.as_deref() {
+                ui::info(format!("Would record parent branch {parent:?}"))?;
+            }
             ui::finish(format!(
                 "Would create a worktree for {branch} from {} at {}; no changes made.",
                 facts.source,

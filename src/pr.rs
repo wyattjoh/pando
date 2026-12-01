@@ -15,7 +15,7 @@ use std::{
 use cliclack::confirm;
 use console::{Key, Term};
 
-use crate::branch::{TargetSelection, TargetSource};
+use crate::branch::{TargetError, TargetSelection, TargetSource};
 
 mod provider;
 
@@ -59,6 +59,7 @@ pub(crate) const ERRORS: &[&str] = &[
     "provider.unsupported",
     "pr.invalid_source",
     "pr.invalid_base",
+    "pr.parent_unavailable",
     "pr.base_unpublished",
     "provider.unauthenticated",
     "provider.preflight_failed",
@@ -78,6 +79,8 @@ pub(crate) enum PrResult {
         base_repository: String,
         base_branch: String,
         base_source: TargetSource,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        parent_branch: Option<String>,
         head_repository: String,
         head_branch: String,
         remote: String,
@@ -89,6 +92,7 @@ pub(crate) enum PrResult {
         provider: String,
         base_repository: String,
         base_branch: String,
+        base_source: TargetSource,
         head_repository: String,
         head_branch: String,
         remote: String,
@@ -279,6 +283,42 @@ fn execute(
     let cwd = env::current_dir()?;
     let repo = crate::git::RepositoryObservation::new(&cwd).repository()?;
     let config = crate::config::EffectiveConfig::load(&repo)?;
+    let snapshot = crate::branch::Snapshot::observe(&repo)?;
+    let head = repo.current_branch()?.to_owned();
+    let TargetSelection {
+        branch: base,
+        source: base_source,
+    } = match snapshot.select_target(
+        requested_base,
+        &head,
+        config.target_branch.as_deref(),
+        config.target_branch_source,
+    ) {
+        Ok(selection) => selection,
+        Err(TargetError::Invalid(error)) => {
+            return fail(json_mode, "pr.invalid_base", &format!("{error:#}"));
+        }
+        Err(TargetError::ParentUnavailable(error)) => {
+            return fail(json_mode, "pr.parent_unavailable", &error.message("--base"));
+        }
+    };
+    if head == base {
+        return fail(
+            json_mode,
+            "pr.invalid_source",
+            "current branch cannot also be the pull request base",
+        );
+    }
+    let local_base_commit = snapshot.local_commit(&base);
+    if local_base_commit.is_none() && !snapshot.has_remote_branch(&base) {
+        return fail(
+            json_mode,
+            "pr.invalid_base",
+            &format!(
+                "pull request base {base:?} is neither a local nor a fetched remote-tracking branch"
+            ),
+        );
+    }
     let metadata_required = title.is_none() || body.is_none();
     if metadata_required {
         let Some(generator) = config.pr_generation.command.as_ref() else {
@@ -297,37 +337,6 @@ fn execute(
                 "shared PR generator approval is required; run pando trust pr-approve",
             );
         }
-    }
-    let snapshot = crate::branch::Snapshot::observe(&repo)?;
-    let TargetSelection {
-        branch: base,
-        source: base_source,
-    } = match snapshot.select_target(
-        requested_base,
-        None,
-        config.target_branch.as_deref(),
-        config.target_branch_source,
-    ) {
-        Ok(selection) => selection,
-        Err(error) => return fail(json_mode, "pr.invalid_base", &format!("{error:#}")),
-    };
-    let head = repo.current_branch()?.to_owned();
-    if head == base {
-        return fail(
-            json_mode,
-            "pr.invalid_source",
-            "current branch cannot also be the pull request base",
-        );
-    }
-    let local_base_commit = snapshot.local_commit(&base);
-    if local_base_commit.is_none() && !snapshot.has_remote_branch(&base) {
-        return fail(
-            json_mode,
-            "pr.invalid_base",
-            &format!(
-                "pull request base {base:?} is neither a local nor a fetched remote-tracking branch"
-            ),
-        );
     }
     let push_plan = match snapshot.publication(&head, requested_remote.as_deref()) {
         Ok(crate::branch::PushResolution::Planned(plan)) => plan,
@@ -549,6 +558,7 @@ fn execute(
                 base_repository: base_repo,
                 base_branch: base.clone(),
                 base_source,
+                parent_branch: snapshot.parent_branch(&head).map(str::to_owned),
                 head_repository: head_owner,
                 head_branch: head.clone(),
                 remote: push_plan.remote,
@@ -640,6 +650,7 @@ fn execute(
             provider: provider_name.into(),
             base_repository: base_repo,
             base_branch: base.clone(),
+            base_source,
             head_repository: head_owner,
             head_branch: head.clone(),
             remote: push_plan.remote,
@@ -978,13 +989,24 @@ fn render_outcome(outcome: PrOutcome, json_mode: bool, request_id: Option<String
         return Ok(());
     }
     match outcome.result {
-        Ok(PrResult::Created { url, .. }) => {
+        Ok(PrResult::Created {
+            url,
+            base_branch,
+            base_source,
+            ..
+        }) => {
+            if base_source == TargetSource::Parent {
+                let _ = crate::ui::info(format!(
+                    "Pull request base: {base_branch} (recorded parent)"
+                ));
+            }
             crate::ui::finish(crate::ui::success_style().apply_to(url))
         }
         Ok(PrResult::DryRun {
             base_repository,
             base_branch,
             base_source,
+            parent_branch,
             ..
         }) => {
             let source = match base_source {
@@ -995,8 +1017,13 @@ fn render_outcome(outcome: PrOutcome, json_mode: bool, request_id: Option<String
                 TargetSource::Global => "global config",
                 TargetSource::Fallback => "fallback",
             };
+            let parent = parent_branch
+                .filter(|_| base_source != TargetSource::Parent)
+                .map_or(String::new(), |branch| {
+                    format!(" Recorded parent: {branch:?}.")
+                });
             crate::ui::finish(crate::ui::success_style().apply_to(format!(
-                "Pull request dry-run complete. Base: {base_repository}:{base_branch} ({source})."
+                "Pull request dry-run complete. Base: {base_repository}:{base_branch} ({source}).{parent}"
             )))
         }
         Err(error) => bail!("{}: {}", error.code, error.message),

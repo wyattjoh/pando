@@ -803,7 +803,9 @@
         "fetch_base_ref",
         "create_branch",
         "create_worktree",
-        "copy_included_files"
+        "record_parent",
+        "copy_included_files",
+        "git.set_branch_parent"
       ],
       "effect_detail_schemas": {
         "copy_included_files": {
@@ -919,6 +921,27 @@
           ],
           "title": "EffectDetails",
           "type": "object"
+        },
+        "record_parent": {
+          "$schema": "https://json-schema.org/draft/2020-12/schema",
+          "properties": {
+            "branch": {
+              "type": "string"
+            },
+            "parent": {
+              "type": "string"
+            },
+            "tip": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "branch",
+            "parent",
+            "tip"
+          ],
+          "title": "ParentEffectDetails",
+          "type": "object"
         }
       },
       "error_codes": [
@@ -942,6 +965,7 @@
         "switch.approval_required",
         "switch.plan_stale",
         "switch.creation_failed",
+        "switch.parent_record_failed",
         "switch.include_failed",
         "switch.setup_failed",
         "switch.setup_incomplete",
@@ -1272,6 +1296,12 @@
                 "const": "creation_plan",
                 "type": "string"
               },
+              "parent": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
               "start_point": {
                 "type": "string"
               }
@@ -1315,6 +1345,12 @@
               "outcome": {
                 "const": "creation_plan",
                 "type": "string"
+              },
+              "parent": {
+                "type": [
+                  "string",
+                  "null"
+                ]
               },
               "remote": {
                 "type": [
@@ -1365,6 +1401,12 @@
               "outcome": {
                 "const": "created",
                 "type": "string"
+              },
+              "parent": {
+                "type": [
+                  "string",
+                  "null"
+                ]
               },
               "remote": {
                 "type": [
@@ -1729,7 +1771,9 @@
         "create_branch",
         "create_worktree",
         "set_branch_description",
-        "copy_included_files"
+        "record_parent",
+        "copy_included_files",
+        "git.set_branch_parent"
       ],
       "effect_detail_schemas": {
         "copy_included_files": {
@@ -1845,6 +1889,27 @@
           ],
           "title": "EffectDetails",
           "type": "object"
+        },
+        "record_parent": {
+          "$schema": "https://json-schema.org/draft/2020-12/schema",
+          "properties": {
+            "branch": {
+              "type": "string"
+            },
+            "parent": {
+              "type": "string"
+            },
+            "tip": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "branch",
+            "parent",
+            "tip"
+          ],
+          "title": "ParentEffectDetails",
+          "type": "object"
         }
       },
       "error_codes": [
@@ -1869,6 +1934,7 @@
         "create.plan_stale",
         "create.creation_failed",
         "create.description_failed",
+        "create.parent_record_failed",
         "create.include_failed",
         "create.setup_failed",
         "trust.approval_required"
@@ -2205,6 +2271,12 @@
                 "const": "creation_plan",
                 "type": "string"
               },
+              "parent": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
               "start_point": {
                 "type": "string"
               }
@@ -2248,6 +2320,12 @@
               "outcome": {
                 "const": "creation_plan",
                 "type": "string"
+              },
+              "parent": {
+                "type": [
+                  "string",
+                  "null"
+                ]
               },
               "remote": {
                 "type": [
@@ -2298,6 +2376,12 @@
               "outcome": {
                 "const": "created",
                 "type": "string"
+              },
+              "parent": {
+                "type": [
+                  "string",
+                  "null"
+                ]
               },
               "remote": {
                 "type": [
@@ -2737,6 +2821,7 @@
         "merge.primary_forbidden",
         "merge.target_unavailable",
         "merge.invalid_target",
+        "merge.parent_unavailable",
         "merge.dirty",
         "merge.not_fast_forwardable",
         "merge.squash_generator_missing",
@@ -3454,6 +3539,7 @@
         "provider.unsupported",
         "pr.invalid_source",
         "pr.invalid_base",
+        "pr.parent_unavailable",
         "pr.base_unpublished",
         "provider.unauthenticated",
         "provider.preflight_failed",
@@ -3749,6 +3835,12 @@
                 "const": "dry_run",
                 "type": "string"
               },
+              "parent_branch": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
               "provider": {
                 "type": "string"
               },
@@ -3779,6 +3871,9 @@
               "base_repository": {
                 "type": "string"
               },
+              "base_source": {
+                "$ref": "#/$defs/TargetSource"
+              },
               "draft": {
                 "type": "boolean"
               },
@@ -3808,6 +3903,7 @@
               "provider",
               "base_repository",
               "base_branch",
+              "base_source",
               "head_repository",
               "head_branch",
               "remote",

@@ -322,6 +322,20 @@ impl<'cwd> WorktreeMutation<'cwd> {
         }
     }
 
+    /// Records the pinned start of a branch before publishing its parent name.
+    pub(crate) fn record_parent(self, branch: &str, parent: &str, tip: &str) -> Result<()> {
+        let [tip_key, parent_key] = branch_parent_config_keys(branch);
+        for (key, value) in [(tip_key, tip), (parent_key, parent)] {
+            let output = run_git(
+                self.cwd,
+                ["config", "--local", "--replace-all", &key, value],
+            )
+            .with_context(|| format!("failed to start Git while setting {key}"))?;
+            ensure_success(&output, &format!("setting {key}"))?;
+        }
+        Ok(())
+    }
+
     /// Removes a registered worktree while retaining its branch.
     ///
     /// # Errors
@@ -342,6 +356,14 @@ impl<'cwd> WorktreeMutation<'cwd> {
             stderr: output.stderr,
         })
     }
+}
+
+/// Config keys in write order: the tip must exist before the parent is published.
+pub(crate) fn branch_parent_config_keys(branch: &str) -> [String; 2] {
+    [
+        format!("branch.{branch}.pando-parent-tip"),
+        format!("branch.{branch}.pando-parent"),
+    ]
 }
 
 /// Typed transcript from a captured lifecycle mutation.
@@ -1327,6 +1349,66 @@ pub(crate) struct PushPlan {
     pub(crate) set_upstream: bool,
 }
 
+/// A published parent name, with its pinned tip if the record is complete.
+#[derive(Debug, Eq, PartialEq)]
+pub(crate) struct BranchParent {
+    pub(crate) branch: String,
+    pub(crate) tip: Option<String>,
+}
+
+fn observe_branch_parents(cwd: &Path) -> Result<HashMap<String, BranchParent>> {
+    let output = run_git(
+        cwd,
+        [
+            "config",
+            "--local",
+            "--null",
+            "--get-regexp",
+            r"^branch\..*\.pando-parent(-tip)?$",
+        ],
+    )
+    .context("failed to read recorded branch parents")?;
+    if output.status.code() == Some(1) && output.stderr.is_empty() {
+        return Ok(HashMap::new()); // No matching keys.
+    }
+    ensure_success(&output, "reading recorded branch parents")?;
+    Ok(parse_branch_parents(&output.stdout))
+}
+
+/// Git emits `key\nvalue\0` (or just `key\0` for a valueless entry).
+fn parse_branch_parents(bytes: &[u8]) -> HashMap<String, BranchParent> {
+    let mut fields = HashMap::<_, (Option<String>, Option<String>)>::new();
+    for entry in bytes.split(|byte| *byte == 0) {
+        let mut entry = entry.splitn(2, |byte| *byte == b'\n');
+        let key = entry.next().and_then(|key| std::str::from_utf8(key).ok());
+        let Some(key) = key.and_then(|key| key.strip_prefix("branch.")) else {
+            continue;
+        };
+        // Invalid UTF-8 must not erase the parent key and enable fallback.
+        let value = entry
+            .next()
+            .and_then(|value| std::str::from_utf8(value).ok())
+            .unwrap_or("");
+        if let Some(branch) = key.strip_suffix(".pando-parent-tip") {
+            fields.entry(branch).or_default().1 = normalized_head(value);
+        } else if let Some(branch) = key.strip_suffix(".pando-parent") {
+            fields.entry(branch).or_default().0 = Some(value.to_owned());
+        }
+    }
+    fields
+        .into_iter()
+        .filter_map(|(name, (branch, tip))| {
+            Some((
+                name.to_owned(),
+                BranchParent {
+                    branch: branch?,
+                    tip,
+                },
+            ))
+        })
+        .collect()
+}
+
 /// Raw Git facts consumed by one immutable branch planning snapshot.
 pub(crate) struct BranchRefObservation {
     pub(crate) local: Vec<String>,
@@ -1337,6 +1419,7 @@ pub(crate) struct BranchRefObservation {
     pub(crate) remote_urls: HashMap<String, String>,
     pub(crate) upstreams: HashMap<String, String>,
     pub(crate) origin_head: Option<String>,
+    pub(crate) parents: HashMap<String, BranchParent>,
 }
 
 /// Observes all branch publication and target facts in one bounded epoch.
@@ -1369,6 +1452,7 @@ pub(crate) fn observe_branch_refs(cwd: &Path) -> Result<BranchRefObservation> {
         remote_urls,
         upstreams,
         origin_head,
+        parents: observe_branch_parents(cwd)?,
     })
 }
 
@@ -1465,6 +1549,13 @@ impl StartOrigin {
 }
 
 impl NewBranchBase {
+    pub(crate) fn parent(&self) -> Option<&str> {
+        match &self.origin {
+            StartOrigin::LocalBranch(branch) => Some(branch),
+            _ => None,
+        }
+    }
+
     pub(crate) fn base_ref(&self) -> Option<&BaseRef> {
         match &self.origin {
             StartOrigin::RemoteTracking(base) => Some(base),
@@ -2507,9 +2598,9 @@ mod tests {
     use std::{collections::BTreeSet, os::unix::ffi::OsStrExt};
 
     use super::{
-        TerminalLayout, parse_branch_refs, parse_commit_batch, parse_committer_timestamp,
-        parse_completion_branch_names, parse_porcelain, parse_remote_branch_refs,
-        parse_status_porcelain, terminal_rows_for_line,
+        TerminalLayout, parse_branch_parents, parse_branch_refs, parse_commit_batch,
+        parse_committer_timestamp, parse_completion_branch_names, parse_porcelain,
+        parse_remote_branch_refs, parse_status_porcelain, terminal_rows_for_line,
     };
     use crate::WorktreeKind;
 
@@ -2522,6 +2613,41 @@ mod tests {
         let mut layout = TerminalLayout::new(4);
         layout.observe(b"12345\n12\r34");
         assert_eq!(layout.finish(), (3, false));
+    }
+
+    #[test]
+    fn parses_branch_parents_with_dotted_names_and_half_written_records() {
+        let sha1 = "1234567890abcdef1234567890abcdef12345678";
+        let sha256 = "a".repeat(64);
+        let input = format!(
+            concat!(
+                "branch.Team/topic.v2.pando-parent-tip\n{0}\0",
+                "branch.Team/topic.v2.pando-parent\nstack/api.v1\0",
+                "branch.tip-only.pando-parent-tip\n{0}\0",
+                "branch.parent-only.pando-parent\nmain\0",
+                "branch.bad-tip.pando-parent\nmain\0",
+                "branch.bad-tip.pando-parent-tip\nnot-an-oid\0",
+                "branch.valueless.pando-parent\0",
+                "branch.mixed-order.pando-parent\nold\0",
+                "branch.mixed-order.pando-parent-tip\n{1}\0",
+                "branch.mixed-order.pando-parent\nnew\0",
+            ),
+            sha1, sha256
+        );
+        let mut bytes = input.into_bytes();
+        bytes.extend_from_slice(b"branch.non-utf8-parent.pando-parent\n\xff\0");
+        let parents = parse_branch_parents(&bytes);
+        assert_eq!(parents.len(), 6);
+        assert_eq!(parents["Team/topic.v2"].branch, "stack/api.v1");
+        assert_eq!(parents["Team/topic.v2"].tip.as_deref(), Some(sha1));
+        assert!(!parents.contains_key("tip-only"));
+        assert_eq!(parents["parent-only"].branch, "main");
+        assert_eq!(parents["parent-only"].tip, None);
+        assert_eq!(parents["bad-tip"].tip, None);
+        assert_eq!(parents["valueless"].branch, "");
+        assert_eq!(parents["non-utf8-parent"].branch, "");
+        assert_eq!(parents["mixed-order"].branch, "new");
+        assert_eq!(parents["mixed-order"].tip.as_deref(), Some(sha256.as_str()));
     }
 
     #[test]

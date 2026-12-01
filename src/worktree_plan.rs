@@ -50,6 +50,7 @@ pub(crate) const SWITCH_ERRORS: &[&str] = &[
     "switch.approval_required",
     "switch.plan_stale",
     "switch.creation_failed",
+    "switch.parent_record_failed",
     "switch.include_failed",
     "switch.setup_failed",
     "switch.setup_incomplete",
@@ -79,6 +80,7 @@ pub(crate) const CREATE_ERRORS: &[&str] = &[
     "create.plan_stale",
     "create.creation_failed",
     "create.description_failed",
+    "create.parent_record_failed",
     "create.include_failed",
     "create.setup_failed",
     "trust.approval_required",
@@ -88,19 +90,24 @@ pub(crate) const SWITCH_ACTIONS: &[&str] = &[
     "fetch_base_ref",
     "create_branch",
     "create_worktree",
+    "record_parent",
     "copy_included_files",
+    "git.set_branch_parent",
 ];
 pub(crate) const CREATE_ACTIONS: &[&str] = &[
     "fetch_base_ref",
     "create_branch",
     "create_worktree",
     "set_branch_description",
+    "record_parent",
     "copy_included_files",
+    "git.set_branch_parent",
 ];
 
 pub(crate) fn effect_detail_schemas() -> serde_json::Value {
     json!({
-        "copy_included_files": schemars::schema_for!(include::EffectDetails)
+        "copy_included_files": schemars::schema_for!(include::EffectDetails),
+        "record_parent": schemars::schema_for!(ParentEffectDetails<'_>)
     })
 }
 
@@ -194,6 +201,8 @@ pub(crate) enum OperationResult {
         base_ref: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
         from: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        parent: Option<String>,
         approval_required: bool,
     },
     CreationPlan {
@@ -207,6 +216,8 @@ pub(crate) enum OperationResult {
         base_ref: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
         from: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        parent: Option<String>,
         remote: Option<String>,
     },
     Created {
@@ -220,6 +231,8 @@ pub(crate) enum OperationResult {
         base_ref: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
         from: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        parent: Option<String>,
         remote: Option<String>,
     },
 }
@@ -263,6 +276,66 @@ struct Plan {
     registered_worktrees: Vec<PathBuf>,
     fetch: FetchIntent,
     dry_run: bool,
+}
+
+#[derive(JsonSchema, Serialize)]
+struct ParentEffectDetails<'a> {
+    branch: &'a str,
+    parent: &'a str,
+    tip: &'a str,
+}
+
+impl ParentEffectDetails<'_> {
+    fn recovery(
+        &self,
+        working_directory: BytePath,
+    ) -> RecoveryAction<protocol::Request<RetryInput>> {
+        let [tip_key, parent_key] = git::branch_parent_config_keys(self.branch);
+        RecoveryAction {
+            action: "git.set_branch_parent".into(),
+            description: "Set the pinned parent tip and then the parent in repository-local Git configuration".into(),
+            mutation: MutationClass::Config,
+            requires_human_approval: false,
+            invocation: RecoveryInvocation {
+                argv: vec![
+                    "sh".into(),
+                    "-c".into(),
+                    r#"git config --local --replace-all "$1" "$2" && git config --local --replace-all "$3" "$4""#.into(),
+                    "git.set_branch_parent".into(),
+                    tip_key,
+                    self.tip.into(),
+                    parent_key,
+                    self.parent.into(),
+                ],
+                stdin: None,
+                working_directory: Some(working_directory),
+            },
+        }
+    }
+
+    fn instructions(&self) -> String {
+        let [tip_key, parent_key] = git::branch_parent_config_keys(self.branch);
+        format!(
+            "finish the record with git config --local --replace-all {} {} && git config --local --replace-all {} {}",
+            protocol::shell_quote(&tip_key),
+            protocol::shell_quote(self.tip),
+            protocol::shell_quote(&parent_key),
+            protocol::shell_quote(self.parent),
+        )
+    }
+}
+
+impl Plan {
+    fn parent_record(&self) -> Option<ParentEffectDetails<'_>> {
+        let Source::New { base } = &self.source else {
+            return None;
+        };
+        Some(ParentEffectDetails {
+            branch: &self.branch,
+            parent: base.parent()?,
+            tip: &base.commit,
+        })
+    }
 }
 
 /// The result of executing a navigation or creation plan.
@@ -475,6 +548,7 @@ pub(crate) struct ConfirmedStart {
 /// Renderable facts for a genuinely new branch decision.
 #[derive(Debug)]
 pub(crate) struct NewBranchFacts {
+    pub(crate) parent: Option<String>,
     pub(crate) branch: String,
     pub(crate) destination: PathBuf,
     pub(crate) source: String,
@@ -827,6 +901,7 @@ pub(crate) fn prepare(
             Err(error) => return failure("repository.invalid", format!("{error:#}")),
         };
         let facts = NewBranchFacts {
+            parent: base.parent().map(str::to_owned),
             branch: branch.clone(),
             destination: plan.destination.clone(),
             source: new_branch_source(&repository, base, input.from.as_deref()),
@@ -848,6 +923,7 @@ pub(crate) fn prepare(
                         start_point: base.commit.clone(),
                         base_ref: base.base_ref().map(git::BaseRef::reference),
                         from: input.from.clone(),
+                        parent: base.parent().map(str::to_owned),
                         approval_required: true,
                     }),
                     context: OperationContext::Empty {},
@@ -880,6 +956,7 @@ pub(crate) fn prepare(
                     start_point: Some(base.commit.clone()),
                     base_ref: base.base_ref().map(git::BaseRef::reference),
                     from: input.from.clone(),
+                    parent: base.parent().map(str::to_owned),
                     remote: None,
                 }),
                 context: OperationContext::Empty {},
@@ -1482,12 +1559,30 @@ pub(crate) fn execute_prepared(
         let mut observations = setup::Observations::captured();
         let outcome = execute_planned(&repository, &plan, &input, &mut observations);
         let (unsupported_skips, warning_skips) = skipped_paths(&outcome.effects);
-        if let Some(progress) = progress {
-            if outcome.result.is_err() {
+        let events = observations.finish();
+        let parent_message = events.iter().find_map(|event| match event {
+            setup::Observation::ParentRecorded(parent) => {
+                Some(setup::recorded_parent_message(parent))
+            }
+            _ => None,
+        });
+        if outcome.result.is_err() {
+            if let Some(progress) = progress {
                 let _ = progress.fail("Failed to create worktree");
-            } else {
-                let message = completion_message(&outcome.effects);
+            }
+            if let Some(message) = parent_message {
+                let _ = ui::step(message);
+            }
+        } else {
+            let mut message = completion_message(&outcome.effects);
+            if let Some(parent_message) = parent_message {
+                message.push_str(". ");
+                message.push_str(&parent_message);
+            }
+            if let Some(progress) = progress {
                 let _ = progress.complete(&message, ui::Completion::Outro);
+            } else {
+                let _ = ui::finish(message);
             }
         }
         if !unsupported_skips.is_empty() {
@@ -1499,7 +1594,7 @@ pub(crate) fn execute_prepared(
         if !warning_skips.is_empty() {
             let _ = ui::warning(format!("Skipped cloning {}", warning_skips.join(", ")));
         }
-        for observation in observations.finish() {
+        for observation in events {
             if let setup::Observation::IncludedAbsolutePathWarnings(paths) = observation {
                 let _ = ui::warning(format!(
                     "Cloned {} may still reference the source worktree path",
@@ -1790,21 +1885,22 @@ fn execute_planned(
     input: &OperationInput,
     observations: &mut setup::Observations,
 ) -> OperationOutcome {
-    let command = plan.intent.id();
     let branch = plan.branch.clone();
     let working_directory = BytePath::path(&repository.current().path);
-    let destination_path = plan.destination.clone();
-    let destination = BytePath::path(&destination_path);
+    let destination = BytePath::path(&plan.destination);
     let new_base = match &plan.source {
-        Source::New { base } => Some(base.clone()),
+        Source::New { base } => Some(base),
         _ => None,
     };
     match execute(repository, plan, observations) {
         Ok(execution) => {
             let (kind, start_point, base_ref) = new_base.map_or((None, None, None), |base| {
                 let base_ref = base.base_ref().map(git::BaseRef::reference);
-                (Some("new"), Some(base.commit), base_ref)
+                (Some("new"), Some(base.commit.clone()), base_ref)
             });
+            let parent = new_base
+                .and_then(git::NewBranchBase::parent)
+                .map(str::to_owned);
             let result = if input.dry_run {
                 OperationResult::CreationPlan {
                     branch,
@@ -1813,6 +1909,7 @@ fn execute_planned(
                     start_point,
                     base_ref,
                     from: input.from.clone(),
+                    parent,
                     remote: source_remote(&plan.source),
                 }
             } else {
@@ -1823,6 +1920,7 @@ fn execute_planned(
                     start_point,
                     base_ref,
                     from: input.from.clone(),
+                    parent,
                     remote: source_remote(&plan.source),
                 }
             };
@@ -1835,14 +1933,7 @@ fn execute_planned(
                 destination: (!input.dry_run).then_some(execution.destination),
             }
         }
-        Err(execution) => execution_failure_outcome(
-            command,
-            branch,
-            input,
-            working_directory,
-            destination_path,
-            execution,
-        ),
+        Err(execution) => execution_failure_outcome(plan, working_directory, execution),
     }
 }
 
@@ -2055,22 +2146,24 @@ fn blocker_outcome(
 }
 
 fn execution_failure_outcome(
-    command: &str,
-    branch: String,
-    input: &OperationInput,
+    plan: &Plan,
     working_directory: BytePath,
-    destination: PathBuf,
     failure: ExecutionFailure,
 ) -> OperationOutcome {
+    let command = plan.intent.id();
+    let branch = plan.branch.clone();
+    let destination = plan.destination.clone();
     let code = match failure.code {
         "description_failed" => "create.description_failed".into(),
+        "parent_record_failed" => format!("{command}.parent_record_failed"),
         "include_failed" => format!("{command}.include_failed"),
         "setup_failed" => format!("{command}.setup_failed"),
         "plan_stale" => format!("{command}.plan_stale"),
         _ => format!("{command}.creation_failed"),
     };
     let mut recovery = Vec::new();
-    if let Some(description) = input
+    let mut message = format!("{:#}", failure.error);
+    if let Some(description) = plan
         .description
         .as_deref()
         .filter(|_| code == "create.description_failed")
@@ -2095,6 +2188,13 @@ fn execution_failure_outcome(
             },
         });
     }
+    if let Some(record) = plan
+        .parent_record()
+        .filter(|_| failure.code == "parent_record_failed")
+    {
+        message = format!("{code}: {message}; {}", record.instructions());
+        recovery.push(record.recovery(working_directory.clone()));
+    }
     if failure.setup_incomplete {
         recovery.push(RecoveryAction {
             action: format!("{command}.recover_setup"),
@@ -2111,10 +2211,7 @@ fn execution_failure_outcome(
     }
     let enters_destination = failure.entry == setup::EntryDisposition::Enter;
     OperationOutcome {
-        result: Err(OperationFailure {
-            code,
-            message: format!("{:#}", failure.error),
-        }),
+        result: Err(OperationFailure { code, message }),
         context: OperationContext::Branch(BranchContext {
             branch,
             destination: Some(BytePath::path(&destination)),
@@ -2586,6 +2683,23 @@ fn execute(
         }
         effects[index].completed = true;
     }
+    if let Some(record) = plan.parent_record() {
+        let index = effects
+            .iter()
+            .position(|effect| effect.action == "record_parent")
+            .expect("parent plans carry a record effect");
+        effects[index].attempted = true;
+        if let Err(error) = mutation.record_parent(record.branch, record.parent, record.tip) {
+            return Err(if let Some(incomplete) = incomplete {
+                let value = incomplete.post_creation_failed(error);
+                failure("parent_record_failed", value.error, effects, true, true)
+            } else {
+                failure("parent_record_failed", error, effects, true, false)
+            });
+        }
+        effects[index].completed = true;
+        observations.emit(setup::Observation::ParentRecorded(record.parent.to_owned()));
+    }
     if let Some(include_file) = plan.include_file.as_deref() {
         let index = effects
             .iter()
@@ -2774,6 +2888,14 @@ fn planned_effects(plan: &Plan) -> Vec<Effect> {
             attempted: false,
             completed: false,
             details: Some(json!({"branch":plan.branch,"description":description})),
+        });
+    }
+    if let Some(record) = plan.parent_record() {
+        effects.push(Effect {
+            action: "record_parent".into(),
+            attempted: false,
+            completed: false,
+            details: Some(json!(record)),
         });
     }
     if let Some(include_file) = &plan.include_file {

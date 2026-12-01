@@ -12,7 +12,17 @@ When metadata is generated, `pr.pull-request-template` may provide a personal or
 
 The generator is invoked up to three times per run. Its stdout and stderr are independently bounded at 64 KiB; limit overflow fails before any push or provider creation. Any other failure — a nonzero exit or a document that is not a single level-one heading followed by a non-empty description — is retried, with the previous rejection appended to the prompt so the generator can correct itself. Retries are silent; the failure after the third attempt reports the attempt count. Leading blank lines and a code fence wrapping the whole document are tolerated rather than retried.
 
-`--base <branch>` (JSON `input.base`) overrides `worktrees.target-branch`. Without either, the base falls back to the local branch pointed to by `origin/HEAD`, then local `main`, then local `master`. A dry run reports the chosen `base_branch` and `base_source` (`argument`, `local`, `shared`, `global`, or `fallback`).
+Pando selects the base from `--base <branch>` (JSON `input.base`), the topic's
+recorded parent, or `worktrees.target-branch` (local, shared, then global).
+Otherwise it falls back to the local branch pointed to by `origin/HEAD`, then
+local `main`, then local `master`. Results report `base_branch` and
+`base_source` (`argument`, `parent`, `local`, `shared`, `global`, or
+`fallback`). A dry run also reports `parent_branch` if recorded, even when
+`--base` overrides it.
+
+A record with no pinned tip or no matching local parent is
+`pr.parent_unavailable`. Pass `--base <branch>` to bypass it for one pull
+request, or follow the error's Git config commands to unset the record.
 
 The base branch's upstream remote identifies the base repository. If there is no upstream, the planned head remote is used only if there is already a remote-tracking ref for the base there. Pando never fetches or pushes the base. An unpublished base fails with `pr.base_unpublished`; publish it yourself and retry. A name with neither a local branch nor a fetched remote-tracking branch fails with `pr.invalid_base`. The current branch cannot be its own base (`pr.invalid_source`).
 

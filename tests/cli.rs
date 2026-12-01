@@ -1792,6 +1792,165 @@ fn merge_into_overrides_configuration_and_lands_in_target_worktree() {
 }
 
 #[test]
+fn merge_uses_the_recorded_parent_by_default() {
+    let repo = Repository::new();
+    let parent = repo.add_worktree("parent worktree", "stack/parent.v1");
+    let root = repo.temp.path().join("topics");
+    let xdg = config_home_with(&root, "  target-branch: main\n");
+    let created = create_command(
+        &repo,
+        &xdg,
+        &[
+            "create",
+            "child",
+            "--from",
+            "stack/parent.v1",
+            "--output",
+            "json",
+        ],
+    );
+    assert!(created.status.success());
+    let tip = assert_json_pure(&created)["result"]["start_point"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let child = root.join("child");
+    git(&child, ["commit", "--allow-empty", "-m", "child changes"]);
+    let child_head = git_output(&child, ["rev-parse", "HEAD"]);
+
+    let run = |args: &[&str]| {
+        Command::cargo_bin("pando")
+            .unwrap()
+            .args(args)
+            .current_dir(&child)
+            .env("HOME", repo.temp.path())
+            .env("XDG_CONFIG_HOME", xdg.path())
+            .output()
+            .unwrap()
+    };
+    let preview = run(&["merge", "--dry-run", "--output", "json"]);
+    assert!(preview.status.success(), "{preview:?}");
+    let value = assert_json_pure(&preview);
+    assert_eq!(value["context"]["target_branch"], "stack/parent.v1");
+    assert_eq!(value["context"]["target_source"], "parent");
+    assert_eq!(value["context"]["parent_branch"], "stack/parent.v1");
+    assert_eq!(git_output(&parent, ["rev-parse", "HEAD"]), tip);
+    let human_preview = run(&["merge", "--dry-run"]);
+    assert!(human_preview.status.success());
+    assert_eq!(human_preview.stdout, b"");
+    assert!(String::from_utf8_lossy(&human_preview.stderr).contains("from the recorded parent"));
+
+    let merged = run(&["merge"]);
+    assert!(merged.status.success(), "{merged:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&merged.stdout),
+        format!("{}\n", parent.canonicalize().unwrap().display())
+    );
+    assert!(String::from_utf8_lossy(&merged.stderr).contains("Merged into stack/parent.v1"));
+    assert_eq!(git_output(&parent, ["rev-parse", "HEAD"]), child_head);
+    assert_eq!(git_output(&repo.main, ["rev-parse", "HEAD"]), tip);
+    assert!(!child.exists());
+}
+
+#[test]
+fn incomplete_parent_does_not_fall_back_but_a_tip_without_a_parent_is_inert() {
+    let repo = Repository::new();
+    let xdg = config_home_with_root(&repo.temp.path().join("topics"));
+    let tip = git_output(&repo.main, ["rev-parse", "main"]);
+    git(&repo.main, ["branch", "alternate"]);
+    git(
+        &repo.main,
+        ["config", "--local", "branch.feature.pando-parent", "main"],
+    );
+    commit_feature_change(&repo);
+    let run = |args: &[&str]| {
+        json_command_with_env(
+            &repo.linked,
+            args,
+            None,
+            &[("XDG_CONFIG_HOME", xdg.path()), ("HOME", repo.temp.path())],
+        )
+    };
+    let merge_preview = ["merge", "--dry-run", "--output", "json"];
+    for (args, code, flag) in [
+        (&merge_preview[..], "merge.parent_unavailable", "--into"),
+        (
+            &["pr", "create", "--dry-run", "--output", "json"][..],
+            "pr.parent_unavailable",
+            "--base",
+        ),
+    ] {
+        let failed = run(args);
+        assert_eq!(failed.status.code(), Some(1));
+        let value = assert_json_pure(&failed);
+        assert_eq!(value["error"]["code"], code);
+        let message = value["error"]["message"].as_str().unwrap();
+        assert!(
+            message.contains("pinned tip") && message.contains(flag),
+            "{message}"
+        );
+        assert!(message.contains("git config --local --unset-all 'branch.feature.pando-parent'"));
+        assert_eq!(value["effects"], serde_json::json!([]));
+    }
+    let overridden = run(&["merge", "--into", "main", "--dry-run", "--output", "json"]);
+    assert!(overridden.status.success(), "{overridden:?}");
+    let value = assert_json_pure(&overridden);
+    assert_eq!(value["context"]["target_branch"], "main");
+    assert_eq!(value["context"]["target_source"], "argument");
+    assert_eq!(value["context"]["parent_branch"], "main");
+    let unavailable = run(&[
+        "merge",
+        "--into",
+        "alternate",
+        "--dry-run",
+        "--output",
+        "json",
+    ]);
+    assert_eq!(unavailable.status.code(), Some(1));
+    let value = assert_json_pure(&unavailable);
+    assert_eq!(value["error"]["code"], "merge.target_unavailable");
+    assert_eq!(value["context"]["parent_branch"], "main");
+
+    git(
+        &repo.main,
+        [
+            "config",
+            "--local",
+            "branch.feature.pando-parent",
+            "removed-parent",
+        ],
+    );
+    git(
+        &repo.main,
+        ["config", "--local", "branch.feature.pando-parent-tip", &tip],
+    );
+    let missing = run(&merge_preview);
+    assert_eq!(missing.status.code(), Some(1));
+    let value = assert_json_pure(&missing);
+    assert_eq!(value["error"]["code"], "merge.parent_unavailable");
+    let message = value["error"]["message"].as_str().unwrap();
+    assert!(
+        message.contains("does not exist as a local branch") && message.contains("removed-parent")
+    );
+    git(
+        &repo.main,
+        [
+            "config",
+            "--local",
+            "--unset-all",
+            "branch.feature.pando-parent",
+        ],
+    );
+    let tip_only = run(&merge_preview);
+    assert!(tip_only.status.success(), "{tip_only:?}");
+    let value = assert_json_pure(&tip_only);
+    assert_eq!(value["context"]["target_source"], "fallback");
+    assert!(value["context"].get("parent_branch").is_none());
+    assert_eq!(git_output(&repo.main, ["rev-parse", "HEAD"]), tip);
+    assert!(repo.linked.exists());
+}
+
+#[test]
 fn merge_into_rejects_unknown_remote_only_and_self_targets() {
     let repo = Repository::new();
     git(
@@ -2005,6 +2164,71 @@ fn json_merge_reports_incomplete_rebase_effect_and_resumes_pinned_journal() {
         .unwrap();
     assert_eq!(effect["attempted"], true);
     assert_eq!(effect["completed"], true);
+    assert_eq!(
+        fs::read_to_string(repo.main.join("README.md")).unwrap(),
+        "resolved\n"
+    );
+}
+
+#[test]
+fn merge_retry_uses_its_journal_after_the_recorded_parent_changes() {
+    let repo = Repository::new();
+    let tip = git_output(&repo.main, ["rev-parse", "main"]);
+    git(&repo.main, ["switch", "-c", "integration"]);
+    git(
+        &repo.main,
+        ["config", "--local", "branch.feature.pando-parent-tip", &tip],
+    );
+    git(
+        &repo.main,
+        [
+            "config",
+            "--local",
+            "branch.feature.pando-parent",
+            "integration",
+        ],
+    );
+    for (cwd, content) in [(&repo.main, "integration\n"), (&repo.linked, "topic\n")] {
+        fs::write(cwd.join("README.md"), content).unwrap();
+        git(cwd, ["add", "README.md"]);
+        git(cwd, ["commit", "-m", content.trim()]);
+    }
+    let args = ["merge", "--no-remove", "--output", "json"];
+    let failed = json_command(&repo.linked, &args, None);
+    assert_eq!(failed.status.code(), Some(1));
+    let value = assert_json_pure(&failed);
+    assert_eq!(value["error"]["code"], "merge.rebase_conflict");
+    assert_eq!(value["context"]["target_source"], "parent");
+    assert_eq!(value["context"]["target_branch"], "integration");
+
+    git(
+        &repo.main,
+        [
+            "config",
+            "--local",
+            "branch.feature.pando-parent",
+            "deleted",
+        ],
+    );
+    git(
+        &repo.main,
+        [
+            "config",
+            "--local",
+            "--unset-all",
+            "branch.feature.pando-parent-tip",
+        ],
+    );
+    fs::write(repo.linked.join("README.md"), "resolved\n").unwrap();
+    git(&repo.linked, ["add", "README.md"]);
+    let retried = json_command(&repo.linked, &args, None);
+    assert!(retried.status.success(), "{retried:?}");
+    let value = assert_json_pure(&retried);
+    let initial = &value["context"]["initial"];
+    assert_eq!(initial["target_source"], "journal");
+    assert_eq!(initial["target_branch"], "integration");
+    assert_eq!(initial["parent_branch"], "deleted");
+    assert_eq!(git_output(&repo.main, ["rev-parse", "main"]), tip);
     assert_eq!(
         fs::read_to_string(repo.main.join("README.md")).unwrap(),
         "resolved\n"
@@ -5320,6 +5544,112 @@ fn pr_explicit_base_is_previewed_and_created_by_both_providers() {
             git_output(&repo.linked, ["rev-parse", "HEAD"])
         );
     }
+}
+
+#[test]
+fn pr_uses_the_recorded_parent_and_reports_it_even_when_overridden() {
+    let repo = Repository::new();
+    let bare = configure_test_forge_remote(&repo);
+    git(
+        &repo.main,
+        [
+            "remote",
+            "set-url",
+            "origin",
+            "git@github.com:alice/project.git",
+        ],
+    );
+    git(&repo.main, ["branch", "stack/parent"]);
+    git(&repo.main, ["push", "origin", "stack/parent"]);
+    let xdg = config_home_with(&repo.temp.path().join("topics"), "  target-branch: main\n");
+    let child = &repo.linked;
+    let tip = git_output(&repo.main, ["rev-parse", "stack/parent"]);
+    git(
+        &repo.main,
+        ["config", "--local", "branch.feature.pando-parent-tip", &tip],
+    );
+    git(
+        &repo.main,
+        [
+            "config",
+            "--local",
+            "branch.feature.pando-parent",
+            "stack/parent",
+        ],
+    );
+    commit_feature_change(&repo);
+    let (fake_bin, capture) = fake_gh(&repo);
+    let path = format!("{}:{}", fake_bin.display(), std::env::var("PATH").unwrap());
+    let run = |args: &[&str]| {
+        Command::cargo_bin("pando")
+            .unwrap()
+            .args([
+                "pr",
+                "create",
+                "--title",
+                "Child",
+                "--description",
+                "Stacked",
+            ])
+            .args(args)
+            .current_dir(child)
+            .env("PATH", &path)
+            .env("GH_CAPTURE", &capture)
+            .env("HOME", repo.temp.path())
+            .env("XDG_CONFIG_HOME", xdg.path())
+            .output()
+            .unwrap()
+    };
+    let preview = run(&["--dry-run", "--output", "json"]);
+    assert!(preview.status.success(), "{preview:?}");
+    let value = assert_json_pure(&preview);
+    assert_eq!(value["result"]["base_source"], "parent");
+    assert_eq!(value["result"]["base_branch"], "stack/parent");
+    assert_eq!(value["result"]["parent_branch"], "stack/parent");
+    assert_eq!(
+        git_output(&bare, ["for-each-ref", "--format=%(refname)", "refs/heads"]),
+        "refs/heads/stack/parent"
+    );
+
+    let published = run(&["--output", "json"]);
+    assert!(published.status.success(), "{published:?}");
+    let value = assert_json_pure(&published);
+    assert_eq!(value["result"]["base_source"], "parent");
+    assert_eq!(value["result"]["base_branch"], "stack/parent");
+    assert!(
+        fs::read_to_string(&capture)
+            .unwrap()
+            .contains("pr create --repo alice/project --base stack/parent --head feature")
+    );
+    assert_eq!(
+        git_output(&bare, ["rev-parse", "refs/heads/feature"]),
+        git_output(child, ["rev-parse", "HEAD"])
+    );
+    assert_eq!(
+        git_output(child, ["rev-parse", "--abbrev-ref", "@{upstream}"]),
+        "origin/feature"
+    );
+    assert_eq!(
+        git_output(child, ["config", "--local", "branch.feature.pando-parent"]),
+        "stack/parent"
+    );
+
+    git(&repo.main, ["branch", "-D", "stack/parent"]);
+    let broken = run(&["--dry-run", "--output", "json"]);
+    assert_eq!(broken.status.code(), Some(1));
+    let value = assert_json_pure(&broken);
+    assert_eq!(value["error"]["code"], "pr.parent_unavailable");
+    let message = value["error"]["message"].as_str().unwrap();
+    assert!(
+        message.contains("--base")
+            && message.contains("git config --local --unset-all 'branch.feature.pando-parent'")
+    );
+    let override_preview = run(&["--dry-run", "--base", "main", "--output", "json"]);
+    assert!(override_preview.status.success(), "{override_preview:?}");
+    let value = assert_json_pure(&override_preview);
+    assert_eq!(value["result"]["base_source"], "argument");
+    assert_eq!(value["result"]["base_branch"], "main");
+    assert_eq!(value["result"]["parent_branch"], "stack/parent");
 }
 
 #[test]
@@ -9908,6 +10238,7 @@ fn json_exact_leaf_help_advertises_complete_operation_contracts() {
             "switch.approval_required",
             "switch.plan_stale",
             "switch.creation_failed",
+            "switch.parent_record_failed",
             "switch.include_failed",
             "switch.setup_failed",
             "switch.setup_incomplete",
@@ -9940,6 +10271,7 @@ fn json_exact_leaf_help_advertises_complete_operation_contracts() {
             "create.plan_stale",
             "create.creation_failed",
             "create.description_failed",
+            "create.parent_record_failed",
             "create.include_failed",
             "create.setup_failed",
             "trust.approval_required"
@@ -11929,6 +12261,160 @@ fn json_create_description_failure_reports_partial_creation_and_recovery() {
 }
 
 #[test]
+fn parent_write_failure_preserves_the_worktree_and_offers_recovery() {
+    let repo = Repository::new();
+    let root = repo.temp.path().join("topics");
+    let xdg = config_home_with_root(&root);
+    fs::write(
+        repo.main.join(".pando.yaml"),
+        "hooks:\n  post-create:\n    - command: touch hook-ran\n",
+    )
+    .unwrap();
+    let mut approval = Command::cargo_bin("pando").unwrap();
+    approval
+        .args(["create", "approval-seed"])
+        .current_dir(&repo.main)
+        .env("XDG_CONFIG_HOME", xdg.path())
+        .env("HOME", repo.temp.path());
+    let approved = run_pty_command(approval, b"y\r");
+    assert!(approved.status.success(), "{}", approved.stderr);
+
+    let request = serde_json::json!({"schema_version": 1, "input": {
+        "branch": "task/partial", "from": "main", "description": "first"
+    }});
+    let mut create = parent_write_failure_command(&repo, &xdg);
+    create
+        .args(["create", "--input-output", "json"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let output = run_json_command(create, Some(&request));
+    assert_eq!(output.status.code(), Some(1));
+    let value = assert_json_pure(&output);
+    assert_eq!(value["error"]["code"], "create.parent_record_failed");
+    assert!(
+        value["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("parent write failed")
+    );
+    assert_eq!(value["context"]["created"], true);
+    assert_eq!(value["context"]["setup"], "incomplete");
+    for effect in &value["effects"].as_array().unwrap()[..3] {
+        assert_eq!(effect["completed"], true);
+    }
+    assert_eq!(value["effects"][3]["action"], "record_parent");
+    assert_eq!(value["effects"][3]["attempted"], true);
+    assert_eq!(value["effects"][3]["completed"], false);
+    assert_eq!(value["next_steps"][0]["action"], "git.set_branch_parent");
+    assert_eq!(value["next_steps"][1]["action"], "create.recover_setup");
+    assert!(root.join("task/partial/.git").exists());
+    assert!(!root.join("task/partial/hook-ran").exists());
+    let tip = git_output(&repo.main, ["rev-parse", "main"]);
+    assert_eq!(
+        git_output(
+            &repo.main,
+            ["config", "--local", "branch.task/partial.pando-parent-tip"]
+        ),
+        tip
+    );
+    assert_eq!(
+        branch_description(&repo.main, "task/partial").as_deref(),
+        Some("first")
+    );
+    let action = &value["next_steps"][0]["invocation"];
+    assert_eq!(
+        action["working_directory"]["value"],
+        repo.main.canonicalize().unwrap().to_str().unwrap()
+    );
+    let argv: Vec<&str> = action["argv"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|value| value.as_str().unwrap())
+        .collect();
+    assert!(
+        Command::new(argv[0])
+            .args(&argv[1..])
+            .current_dir(&repo.main)
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert_eq!(
+        git_output(
+            &repo.main,
+            ["config", "--local", "branch.task/partial.pando-parent"]
+        ),
+        "main"
+    );
+    assert_eq!(
+        git_output(
+            &repo.main,
+            ["config", "--local", "branch.task/partial.pando-parent-tip"]
+        ),
+        tip
+    );
+    let incomplete = create_command(&repo, &xdg, &["switch", "task/partial", "--output", "json"]);
+    assert_eq!(incomplete.status.code(), Some(1));
+    assert_eq!(
+        assert_json_pure(&incomplete)["error"]["code"],
+        "switch.setup_incomplete"
+    );
+}
+
+fn parent_write_failure_command(repo: &Repository, xdg: &TempDir) -> Command {
+    let fake_bin = repo.temp.path().join("parent-failure-bin");
+    fs::create_dir(&fake_bin).unwrap();
+    let fake_git = fake_bin.join("git");
+    fs::write(
+        &fake_git,
+        r#"#!/bin/sh
+case "$1:$2:$3:$4" in
+  config:--local:--replace-all:branch.*.pando-parent)
+    echo 'parent write failed' >&2; exit 71 ;;
+esac
+exec "$REAL_GIT" "$@"
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&fake_git, fs::Permissions::from_mode(0o755)).unwrap();
+    let mut command = Command::cargo_bin("pando").unwrap();
+    command
+        .current_dir(&repo.main)
+        .env("XDG_CONFIG_HOME", xdg.path())
+        .env("HOME", repo.temp.path())
+        .env("PATH", &fake_bin)
+        .env("REAL_GIT", find_executable("git"));
+    command
+}
+
+#[test]
+fn switch_parent_write_failure_reports_recovery_on_stderr() {
+    let repo = Repository::new();
+    let root = repo.temp.path().join("topics");
+    let xdg = config_home_with_root(&root);
+    let mut command = parent_write_failure_command(&repo, &xdg);
+    command.args(["switch", "task/switch", "--from", "main"]);
+    let output = run_pty_command(command, b"y\r");
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(output.stdout, "");
+    let stderr = console::strip_ansi_codes(&output.stderr);
+    assert!(stderr.contains("switch.parent_record_failed"), "{stderr}");
+    assert!(stderr.contains("parent write failed"), "{stderr}");
+    assert!(
+        stderr.contains("git config --local --replace-all"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("branch.task/switch.pando-parent-tip"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("Recorded parent branch"));
+    assert!(root.join("task/switch/.git").exists());
+}
+
+#[test]
 fn json_remove_dry_run_has_effects_and_does_not_remove() {
     let repo = Repository::new();
     let request =
@@ -12636,6 +13122,123 @@ fn create_from_local_branch_overrides_fresh_base() {
 }
 
 #[test]
+fn create_from_local_branch_records_parent_and_pinned_tip() {
+    let repo = Repository::new();
+    let root = repo.temp.path().join("topics");
+    let xdg = config_home_with_root(&root);
+    let parent = "stack/api.v2";
+    let child = "task/one.v1";
+    git(&repo.main, ["branch", parent]);
+    let tip = git_output(&repo.main, ["rev-parse", parent]);
+    advance_local_head(&repo);
+    let from_args = ["create", child, "--from", parent, "--output", "json"];
+    for dry_run in [true, false] {
+        let output = if dry_run {
+            create_command(&repo, &xdg, &[&from_args[..], &["--dry-run"]].concat())
+        } else {
+            create_command(&repo, &xdg, &from_args)
+        };
+        assert!(output.status.success(), "{output:?}");
+        let value = assert_json_pure(&output);
+        assert_eq!(value["result"]["from"], parent);
+        assert_eq!(value["result"]["parent"], parent);
+        assert_eq!(value["result"]["start_point"], tip);
+        let effect = value["effects"].as_array().unwrap().last().unwrap();
+        assert_eq!(effect["action"], "record_parent");
+        assert_eq!(effect["attempted"], !dry_run);
+        assert_eq!(effect["completed"], !dry_run);
+        assert_eq!(
+            effect["details"],
+            serde_json::json!({"branch": child, "parent": parent, "tip": tip})
+        );
+        if dry_run {
+            assert!(!root.join(child).exists());
+            assert_no_branch_parent(&repo.main, child);
+        }
+    }
+    assert_eq!(
+        git_output(
+            &repo.main,
+            [
+                "config",
+                "--local",
+                "--get",
+                &format!("branch.{child}.pando-parent")
+            ]
+        ),
+        parent
+    );
+    assert_eq!(
+        git_output(
+            &repo.main,
+            [
+                "config",
+                "--local",
+                "--get",
+                &format!("branch.{child}.pando-parent-tip")
+            ]
+        ),
+        tip
+    );
+
+    let renamed = "task/renamed.v2";
+    git(&root.join(child), ["branch", "-m", renamed]);
+    assert_no_branch_parent(&repo.main, child);
+    assert_eq!(
+        git_output(
+            &repo.main,
+            [
+                "config",
+                "--local",
+                "--get",
+                &format!("branch.{renamed}.pando-parent")
+            ]
+        ),
+        parent
+    );
+    assert_eq!(
+        git_output(
+            &repo.main,
+            [
+                "config",
+                "--local",
+                "--get",
+                &format!("branch.{renamed}.pando-parent-tip")
+            ]
+        ),
+        tip
+    );
+    git(
+        &repo.main,
+        ["worktree", "remove", root.join(child).to_str().unwrap()],
+    );
+    git(&repo.main, ["branch", "-D", renamed]);
+    assert_no_branch_parent(&repo.main, renamed);
+}
+
+fn assert_no_branch_parent(cwd: &Path, branch: &str) {
+    for entry in ["pando-parent", "pando-parent-tip"] {
+        let output = Command::new("git")
+            .args([
+                "config",
+                "--local",
+                "--get",
+                &format!("branch.{branch}.{entry}"),
+            ])
+            .current_dir(cwd)
+            .output()
+            .unwrap();
+        assert_eq!(
+            output.status.code(),
+            Some(1),
+            "{branch}.{entry}: {output:?}"
+        );
+        assert_eq!(output.stdout, b"");
+        assert_eq!(output.stderr, b"");
+    }
+}
+
+#[test]
 fn create_from_resolves_local_branches_before_tags_and_accepts_revisions() {
     let repo = Repository::new();
     let previous = git_output(&repo.main, ["rev-parse", "HEAD"]);
@@ -12669,6 +13272,86 @@ fn create_from_resolves_local_branches_before_tags_and_accepts_revisions() {
         );
         assert_eq!(&git_output(&repo.main, ["rev-parse", branch]), expected);
     }
+}
+
+#[test]
+fn create_only_records_a_parent_for_an_explicit_local_branch() {
+    let repo = Repository::new();
+    add_local_origin(&repo);
+    let remote_tip = git_output(&repo.main, ["rev-parse", "refs/remotes/origin/main"]);
+    git(&repo.main, ["tag", "--no-sign", "start-tag", &remote_tip]);
+    let head = advance_local_head(&repo);
+    git(&repo.main, ["branch", "origin/main", &head]);
+    let root = repo.temp.path().join("created");
+    let xdg = config_home_with_root(&root);
+    for (child, from, expected) in [
+        ("implicit", None, &head),
+        ("tracking", Some("origin/main"), &remote_tip),
+        ("start/tag", Some("start-tag"), &remote_tip),
+        ("start/commit", Some(remote_tip.as_str()), &remote_tip),
+        ("start/head", Some("HEAD"), &head),
+    ] {
+        let mut args = vec!["create", child, "--output", "json"];
+        if let Some(from) = from {
+            args.extend(["--from", from]);
+        }
+        let output = create_command(&repo, &xdg, &args);
+        assert!(output.status.success(), "{output:?}");
+        let value = assert_json_pure(&output);
+        assert_eq!(value["result"]["start_point"], *expected);
+        assert!(value["result"].get("parent").is_none());
+        assert!(
+            !value["effects"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|effect| effect["action"] == "record_parent")
+        );
+        assert_no_branch_parent(&repo.main, child);
+    }
+    let fresh = config_home_with(&root, "  base: fresh\n");
+    let output = create_command(
+        &repo,
+        &fresh,
+        &["create", "implicit-fresh", "--output", "json"],
+    );
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(
+        assert_json_pure(&output)["result"]["start_point"],
+        remote_tip
+    );
+    assert_no_branch_parent(&repo.main, "implicit-fresh");
+
+    let qualified_local = create_command(
+        &repo,
+        &xdg,
+        &[
+            "create",
+            "qualified",
+            "--from",
+            "refs/heads/origin/main",
+            "--output",
+            "json",
+        ],
+    );
+    assert!(qualified_local.status.success(), "{qualified_local:?}");
+    let value = assert_json_pure(&qualified_local);
+    assert_eq!(value["result"]["parent"], "origin/main");
+    assert_eq!(value["result"]["start_point"], head);
+    assert_eq!(
+        git_output(
+            &repo.main,
+            ["config", "--local", "branch.qualified.pando-parent"]
+        ),
+        "origin/main"
+    );
+    assert_eq!(
+        git_output(
+            &repo.main,
+            ["config", "--local", "branch.qualified.pando-parent-tip"]
+        ),
+        head
+    );
 }
 
 #[test]
@@ -13370,6 +14053,80 @@ fn switch_confirmation_names_the_fresh_base() {
         git_output(&repo.main, ["rev-parse", "topic/confirmed"]),
         published
     );
+}
+
+#[test]
+fn switch_from_local_branch_announces_parent_only_after_approval() {
+    let repo = Repository::new();
+    let root = repo.temp.path().join("topics");
+    let xdg = config_home_with_root(&root);
+    let branch = "child";
+    let args = ["switch", branch, "--from", "main"];
+    let preview = create_command(
+        &repo,
+        &xdg,
+        &[&args[..], &["--dry-run", "--output", "json"]].concat(),
+    );
+    assert!(preview.status.success(), "{preview:?}");
+    let value = assert_json_pure(&preview);
+    assert_eq!(value["result"]["from"], "main");
+    assert_eq!(value["result"]["parent"], "main");
+    assert_eq!(value["result"]["approval_required"], true);
+    assert_eq!(value["effects"][2]["attempted"], false);
+    assert_eq!(value["effects"][2]["completed"], false);
+    assert_no_branch_parent(&repo.main, branch);
+    let human_preview = create_command(&repo, &xdg, &[&args[..], &["--dry-run"]].concat());
+    assert!(human_preview.status.success());
+    assert_eq!(human_preview.stdout, b"");
+    assert!(
+        String::from_utf8_lossy(&human_preview.stderr)
+            .contains("Would record parent branch \"main\"")
+    );
+
+    for answer in [b"n\r", b"y\r"] {
+        let mut command = Command::cargo_bin("pando").unwrap();
+        command
+            .args(args)
+            .current_dir(&repo.main)
+            .env("XDG_CONFIG_HOME", xdg.path())
+            .env("HOME", repo.temp.path());
+        let output = run_pty_command(command, answer);
+        let stderr = console::strip_ansi_codes(&output.stderr);
+        assert_eq!(output.status.success(), answer == b"y\r", "{stderr}");
+        if answer == b"n\r" {
+            assert!(stderr.contains("branch creation declined"));
+            assert_eq!(output.stdout, "");
+            assert!(!stderr.contains("Recorded parent branch"));
+            assert_no_branch_parent(&repo.main, branch);
+        } else {
+            assert!(
+                stderr.contains("Recorded parent branch \"main\""),
+                "{stderr}"
+            );
+            assert!(
+                stderr.contains("--into") && stderr.contains("--base"),
+                "{stderr}"
+            );
+            assert_eq!(
+                output.stdout.trim_end(),
+                root.canonicalize().unwrap().join(branch).to_str().unwrap()
+            );
+            assert_eq!(
+                git_output(
+                    &repo.main,
+                    ["config", "--local", "branch.child.pando-parent"]
+                ),
+                "main"
+            );
+            assert_eq!(
+                git_output(
+                    &repo.main,
+                    ["config", "--local", "branch.child.pando-parent-tip"]
+                ),
+                git_output(&repo.main, ["rev-parse", "main"])
+            );
+        }
+    }
 }
 
 #[test]

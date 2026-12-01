@@ -21,7 +21,7 @@ mod merge_machine;
 
 use crate::{
     Condition, Worktree, WorktreeKind,
-    branch::{Snapshot, TargetSource},
+    branch::{Snapshot, TargetError, TargetSource},
     config::{EffectiveConfig, HookPhase},
     git::{
         self, HistoryObservation, LifecycleMutation, LifecycleOutput, Repository,
@@ -45,6 +45,8 @@ pub struct MergeContext {
     pub repository_identity: BytePath,
     pub source_branch: String,
     pub target_branch: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parent_branch: Option<String>,
     pub phase: MergePhase,
     pub policy: MergePolicy,
     pub source_commit: String,
@@ -70,6 +72,23 @@ pub struct MergeContext {
     pub squash_generator_trusted: bool,
     pub pre_merge_hooks_trusted: bool,
     pub pre_remove_hooks_trusted: bool,
+}
+
+impl MergeContext {
+    fn target_description(&self) -> Option<String> {
+        matches!(
+            self.target_source,
+            MergeTargetSource::Argument | MergeTargetSource::Parent
+        )
+        .then(|| {
+            format!(
+                "{} {:?} ({})",
+                self.target_source.subject(),
+                self.target_branch,
+                self.target_source.origin()
+            )
+        })
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, JsonSchema, PartialEq, Serialize)]
@@ -160,6 +179,8 @@ pub struct MergeTargetLocation {
     pub problem: MergeTargetProblem,
     pub target_branch: String,
     pub target_source: MergeTargetSource,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parent_branch: Option<String>,
     pub primary_worktree: BytePath,
     /// The primary worktree's branch, or `None` when it is detached.
     pub primary_branch: Option<String>,
@@ -305,6 +326,7 @@ pub const MERGE_ERRORS: &[&str] = &[
     "merge.primary_forbidden",
     "merge.target_unavailable",
     "merge.invalid_target",
+    "merge.parent_unavailable",
     "merge.dirty",
     "merge.not_fast_forwardable",
     "merge.squash_generator_missing",
@@ -357,6 +379,7 @@ pub enum PreflightFailureKind {
     LeaseBusy,
     TargetUnavailable,
     InvalidTarget,
+    ParentUnavailable,
     Blocked,
 }
 #[derive(Debug)]
@@ -401,6 +424,7 @@ pub fn merge_preflight_outcome(error: &PreflightFailure) -> MergeOutcome {
         PreflightFailureKind::LeaseBusy => "merge.busy",
         PreflightFailureKind::TargetUnavailable => "merge.target_unavailable",
         PreflightFailureKind::InvalidTarget => "merge.invalid_target",
+        PreflightFailureKind::ParentUnavailable => "merge.parent_unavailable",
         _ => "merge.blocked",
     };
     MergeOutcome {
@@ -934,16 +958,21 @@ fn plan_merge(
     let merge_target = snapshot
         .merge_target(
             selected,
-            None,
+            &source,
             config.target_branch.as_deref(),
             config.target_branch_source,
         )
-        .map_err(|error| {
-            preflight(
+        .map_err(|error| match error {
+            TargetError::Invalid(error) => preflight(
                 PreflightFailureKind::InvalidTarget,
                 format!("{error:#}; create the target branch locally with git branch <branch>"),
-            )
+            ),
+            TargetError::ParentUnavailable(error) => preflight(
+                PreflightFailureKind::ParentUnavailable,
+                error.message("--into"),
+            ),
         })?;
+    let parent_branch = snapshot.parent_branch(&source).map(str::to_owned);
     let target = merge_target.branch;
     snapshot.validate(&target)?;
     let target_source = if journal.is_some() {
@@ -967,7 +996,13 @@ fn plan_merge(
             ),
         ));
     }
-    let target_worktree = locate_target_worktree(&repository, &target, target_source, in_place)?;
+    let target_worktree = locate_target_worktree(
+        &repository,
+        &target,
+        target_source,
+        parent_branch.as_deref(),
+        in_place,
+    )?;
     let source_commit = merge_target.source_commit;
     let target_commit = merge_target.target_commit;
     let mut integration_observed = false;
@@ -1019,7 +1054,13 @@ fn plan_merge(
     // Once the target has been fast-forwarded, its worktree is only the
     // destination, so local changes there no longer block cleanup.
     if !in_place && !cleanup_pending {
-        check_target_worktree(&repository, &target, target_source, &target_worktree)?;
+        check_target_worktree(
+            &repository,
+            &target,
+            target_source,
+            parent_branch.as_deref(),
+            &target_worktree,
+        )?;
     }
     let needs_rebase =
         !cleanup_pending && !rebase_active && !current_history.is_ancestor(&target, &source)?;
@@ -1083,6 +1124,7 @@ fn plan_merge(
         repository_identity: BytePath::path(&identity),
         source_branch: source,
         target_branch: target,
+        parent_branch,
         phase,
         policy,
         source_commit,
@@ -2362,13 +2404,8 @@ pub fn merge_dry_run(input: &MergeInput) -> Result<()> {
             unreachable!("a successful dry run has planned lifecycle context")
         }
     };
-    if context.target_source == MergeTargetSource::Argument {
-        ui::info(format!(
-            "{} {:?} ({})",
-            context.target_source.subject(),
-            context.target_branch,
-            context.target_source.origin()
-        ))?;
+    if let Some(description) = context.target_description() {
+        ui::info(description)?;
     }
     if context.squashes {
         ui::info(if context.squash_commits == 0 {
@@ -3824,6 +3861,7 @@ fn locate_target_worktree(
     repository: &Repository,
     target: &str,
     source: MergeTargetSource,
+    parent_branch: Option<&str>,
     in_place: bool,
 ) -> PreflightResult<PathBuf> {
     let primary = repository
@@ -3839,7 +3877,12 @@ fn locate_target_worktree(
         .collect();
     let unavailable = |problem| {
         Err(target_unavailable(
-            repository, target, source, problem, &owners,
+            repository,
+            target,
+            source,
+            parent_branch,
+            problem,
+            &owners,
         ))
     };
     if in_place {
@@ -3868,6 +3911,7 @@ fn check_target_worktree(
     repository: &Repository,
     target: &str,
     source: MergeTargetSource,
+    parent_branch: Option<&str>,
     path: &Path,
 ) -> PreflightResult<()> {
     let owner = repository
@@ -3899,6 +3943,7 @@ fn check_target_worktree(
             repository,
             target,
             source,
+            parent_branch,
             problem,
             &[owner],
         ))
@@ -3909,6 +3954,7 @@ fn target_unavailable(
     repository: &Repository,
     target: &str,
     source: MergeTargetSource,
+    parent_branch: Option<&str>,
     problem: MergeTargetProblem,
     owners: &[&Worktree],
 ) -> PreflightFailure {
@@ -3926,13 +3972,12 @@ fn target_unavailable(
                 || "the primary worktree is detached".to_owned(),
                 |branch| format!("the primary worktree is on {branch:?}"),
             );
-            let configure = if matches!(
-                source,
-                MergeTargetSource::Journal | MergeTargetSource::Argument
-            ) {
-                ""
-            } else {
-                ", or set worktrees.target-branch in .pando.local.yaml, .pando.yaml, or the global config"
+            let configure = match source {
+                MergeTargetSource::Journal | MergeTargetSource::Argument => "",
+                MergeTargetSource::Parent => ", or override the parent with --into <branch>",
+                _ => {
+                    ", or set worktrees.target-branch in .pando.local.yaml, .pando.yaml, or the global config"
+                }
             };
             format!(
                 "{subject} is not checked out in any worktree and {primary_state}; create a target worktree with 'pando switch {target}', switch the primary worktree to {target}{configure}"
@@ -3961,6 +4006,7 @@ fn target_unavailable(
             problem,
             target_branch: target.to_owned(),
             target_source: source,
+            parent_branch: parent_branch.map(str::to_owned),
             primary_worktree: BytePath::path(&primary),
             primary_branch,
             topic_worktree: BytePath::path(&repository.current().path),

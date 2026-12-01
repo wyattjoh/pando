@@ -3,8 +3,7 @@
 **Never use raw `git worktree remove` or `git merge`/`git rebase` for these
 operations.** `pando remove` keeps the local branch ref and runs
 `pre-remove` hooks; `pando clean` is its interactive front end;
-`pando merge` resolves the configured target
-branch, runs `pre-merge` hooks, and is crash-recoverable across
+`pando merge` resolves the target branch, runs `pre-merge` hooks, and is crash-recoverable across
 invocations — a plain `git merge` skips all of that.
 
 ## `pando remove [OPTIONS] [BRANCHES...]`
@@ -107,7 +106,7 @@ Usage: pando merge [OPTIONS]
 
 | Flag | Purpose |
 |---|---|
-| `--into <branch>` | Override the configured target for this invocation with an existing local branch other than the topic |
+| `--into <branch>` | Override the default target for this invocation with an existing local branch other than the topic |
 | `--no-rebase` | Disable the default rebase when the topic has diverged from its target |
 | `--no-remove` | Keep the topic worktree/branch after a successful merge |
 | `--no-squash` | Merge the topic's commits as they are instead of collapsing them into one |
@@ -181,17 +180,22 @@ context is typed:
 `problem` is one of `not_checked_out`, `ambiguous`, `checked_out_elsewhere`,
 `dirty` (tracked changes; untracked files do not block), `locked`, or
 `inaccessible`. `target_source` is `argument`, `parent`, `journal`, `local`, `shared`, `global`, or
-`fallback`; `parent` is reserved for recorded-parent selection, which is not yet active. Clients should tolerate additional values. The message says "requested", "configured", "journaled", or "resolved"
-target branch accordingly. `next_steps` offers `worktree.create_target`
+`fallback`. Clients should tolerate additional values. When present, `parent_branch` reports the recorded parent even when `--into` selected a different target. `next_steps` offers `worktree.create_target`
 (`pando switch <target>`) and `worktree.switch_primary` (`git switch
 <target>` in the primary worktree) for a target checked out nowhere, and
 `worktree.enter_target` for a dirty, locked, or conflicting one. Merge never
 creates, switches, or cleans a target worktree itself.
 
-`--into` takes precedence over every configuration layer and fallback. A missing, remote-only, or self target fails with `merge.invalid_target`; create the target locally first. Without `--into`, uses `worktrees.target-branch` when set in `.pando.local.yaml`,
-`.pando.yaml`, or the global config, resolving in that order. Otherwise, it falls back to the local branch pointed to by
-`origin/HEAD`, then local `main`, then local `master`. It errors only when no
-configured or fallback branch exists.
+Merge selects its target in this order: `--into`, the topic's recorded parent,
+`worktrees.target-branch` (local, shared, then global config), then the local
+branch pointed to by `origin/HEAD`, `main`, or `master`. A missing, remote-only,
+or self `--into` target fails with `merge.invalid_target`.
+
+A record with no pinned tip or no matching local parent fails with
+`merge.parent_unavailable`, not a fallback. Use `--into <branch>` to bypass
+the record for one merge, or follow the error's Git config commands to unset
+it. Pando does not detect a parent squash-merged on the forge; if its local
+branch still exists, use `--into <target>` to select the branch it landed in.
 
 ```yaml
 # .pando.local.yaml, .pando.yaml, or global config.yaml
@@ -203,7 +207,7 @@ Crash-recoverable and safe to re-invoke: before its first Git mutation,
 `merge` records the topic worktree/branch, target branch, and initial
 rebase/squash/cleanup policy under Git's common state directory. A per-topic
 lease returns `merge.busy` before hooks when another process already owns the
-same lifecycle. A retry must repeat `--into` exactly, including whether it was omitted; a mismatch returns `merge.policy_conflict`. A later invocation resumes the pinned target/policy, including
+same lifecycle. A retry must repeat `--into` exactly, including whether it was omitted; a mismatch returns `merge.policy_conflict`. A later invocation resumes the pinned target/policy with source `journal`, even if the parent record changes, including
 continuing through rebase conflicts, recognizing an already-completed
 fast-forward, or retrying cleanup without rerunning validated hooks. Source or
 target drift returns `merge.stale_plan` rather than replanning.

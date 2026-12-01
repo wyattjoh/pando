@@ -36,10 +36,15 @@ pub(crate) struct SetupTarget<'a> {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum Observation {
     WorktreeCreated,
+    ParentRecorded(String),
     IncludedFilesCopied(usize),
     IncludedDirectoriesCloned(Vec<PathBuf>),
     IncludedDirectoriesSkipped(Vec<String>),
     IncludedAbsolutePathWarnings(Vec<PathBuf>),
+}
+
+pub(crate) fn recorded_parent_message(parent: &str) -> String {
+    format!("Recorded parent branch {parent:?}; override with merge --into or pr create --base")
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -79,6 +84,7 @@ impl Observations {
         if self.is_human() {
             let _ = match &observation {
                 Observation::WorktreeCreated => ui::step("Created worktree"),
+                Observation::ParentRecorded(parent) => ui::step(recorded_parent_message(parent)),
                 Observation::IncludedFilesCopied(count) => ui::step(format!(
                     "Copied {count} {} from {}",
                     if *count == 1 { "file" } else { "files" },

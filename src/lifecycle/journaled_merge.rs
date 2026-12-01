@@ -119,15 +119,7 @@ pub(crate) struct PreparedMerge {
 
 impl PreparedMerge {
     pub(crate) fn target_description(&self) -> Option<String> {
-        let context = &self.plan.context;
-        matches!(context.target_source, super::MergeTargetSource::Argument).then(|| {
-            format!(
-                "{} {:?} ({})",
-                context.target_source.subject(),
-                context.target_branch,
-                context.target_source.origin()
-            )
-        })
+        self.plan.context.target_description()
     }
 
     #[must_use]

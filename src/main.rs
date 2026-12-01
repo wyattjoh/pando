@@ -99,7 +99,7 @@ enum Commands {
         #[arg(long)]
         dry_run: bool,
     },
-    /// Integrate the current topic into the configured target branch.
+    /// Integrate the current topic into its target branch.
     Merge {
         /// Override the target with an existing local branch.
         #[arg(long)]

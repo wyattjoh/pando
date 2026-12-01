@@ -113,11 +113,12 @@ worktrees:
   target-branch: main
 ```
 
-`target-branch` overrides the default target for `pando merge` and PR
-creation. When it is omitted, operations fall back to the local branch pointed
-to by `origin/HEAD`, then local `main`, then local `master`. Set it in
-`.pando.yaml`, `.pando.local.yaml`, or the global config when a different
-target is needed; the local value wins, then shared, then global.
+`target-branch` supplies the target for `pando merge` and PR creation when
+neither an explicit argument nor a recorded parent applies. When it is
+omitted, those operations fall back to the local branch pointed to by
+`origin/HEAD`, then local `main`, then local `master`. The local config value
+wins over shared, then global. Parent records live in Git branch config,
+not in these Pando configuration layers.
 
 May also set where new branches are cut from, which, like `target-branch`,
 is legal in all three layers:
