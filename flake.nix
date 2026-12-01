@@ -19,7 +19,7 @@
           pkgs = import nixpkgs { inherit system; };
           project = pkgs.rustPlatform.buildRustPackage {
             pname = "pando";
-            version = "0.3.0"; # x-release-please-version
+            version = "0.4.0"; # x-release-please-version
             src = ./.;
             nativeBuildInputs = [
               pkgs.gitMinimal

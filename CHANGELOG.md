@@ -1,5 +1,39 @@
 # Changelog
 
+## [0.4.0](https://github.com/wyattjoh/pando/compare/v0.3.0...v0.4.0) (2026-12-01)
+
+
+### Features
+
+* **include:** clone ignored directories with copy-on-write ([be18b2f](https://github.com/wyattjoh/pando/commit/be18b2f30f106c168fd36907fec3bfe83493ad15))
+* **include:** reflink ignored directories on Linux ([c086481](https://github.com/wyattjoh/pando/commit/c086481515d4f396c609a47bf5c34a113b4d1e08))
+* **merge:** reparent children after landing ([a82bf2a](https://github.com/wyattjoh/pando/commit/a82bf2ad9b1ddbd2c61e5954a96e257af4b696d5))
+* **merge:** restack topics onto rewritten parents ([65b91bc](https://github.com/wyattjoh/pando/commit/65b91bc33cb5d2a4c1d5a37362a8bdd044e3c838))
+* **merge:** support per-invocation target branches ([ba39da3](https://github.com/wyattjoh/pando/commit/ba39da3b4be15778be55c3bae759fa56201cae71))
+* **pr:** support per-invocation base branches ([f65e62f](https://github.com/wyattjoh/pando/commit/f65e62f186ca79fa01bdba297eb2a3b695ee6dad))
+* **worktree:** record and use topic parent branches ([437c1ac](https://github.com/wyattjoh/pando/commit/437c1acea7fff7704afd81747d90801254408465))
+* **worktree:** support explicit new branch start points ([821b74b](https://github.com/wyattjoh/pando/commit/821b74bd453afe3e21b3e679621090d70a4ae2e8))
+
+
+### Bug Fixes
+
+* address stacked targets review findings ([b525ad6](https://github.com/wyattjoh/pando/commit/b525ad6f056ace1fa4893cf298ebc3ee3fabf1b3))
+* **clean:** describe reclaim sizes as upper bounds ([5173da1](https://github.com/wyattjoh/pando/commit/5173da1460319ab320f990d60d33fe211f9f00a1))
+* close stacked target publication and recovery gaps ([20ff1be](https://github.com/wyattjoh/pando/commit/20ff1be763131d2c62d866e2fe9c9a981bdba7a3))
+* **include:** avoid traversing ignored trees ([2bd7c7c](https://github.com/wyattjoh/pando/commit/2bd7c7cda723810b09b66bd3e835d991cba46af6))
+* **include:** compile and clean up Linux reflink clones ([5fc4275](https://github.com/wyattjoh/pando/commit/5fc427532b9bc908a7bd3e659ce9361d31d99a5c))
+* **include:** complete copy-on-write review fixes ([6c66ae7](https://github.com/wyattjoh/pando/commit/6c66ae7a496cacc5bac00d6b1a3566ed1e323824))
+* **include:** guard cloned directory safeguards ([ee1ef59](https://github.com/wyattjoh/pando/commit/ee1ef59f62e855b51677a102249a47c331ab7294))
+* **include:** intersect selectors with ignore rules ([92dbe6a](https://github.com/wyattjoh/pando/commit/92dbe6aba84ce0443455caee2076f2b4c9045b46))
+* **include:** publish clones without replacing destinations ([1f943ca](https://github.com/wyattjoh/pando/commit/1f943ca1705b50859b2ca0fdd444524154759c4a))
+* **include:** reconcile frontier 2 overlap ([0a959b6](https://github.com/wyattjoh/pando/commit/0a959b6634cd6ea3410536f85ce967ece2d92720))
+* **merge:** guard lineage cycles and replay cuts ([2185137](https://github.com/wyattjoh/pando/commit/21851372f333205ea73c9c3db75bc00f494e21fe))
+* **merge:** serialize repository lineage updates ([ecf00ae](https://github.com/wyattjoh/pando/commit/ecf00aedae6f3699618e869995e53155f9417335))
+* **merge:** verify active restack replay plans ([b8ac0c2](https://github.com/wyattjoh/pando/commit/b8ac0c2911ab46db84d72cc5112433ff495e56e9))
+* **merge:** verify restack recovery ([3f56294](https://github.com/wyattjoh/pando/commit/3f56294266a5727fa82777f014c89a3920db5726))
+* **pr:** verify the exact remote base before publication ([f98173b](https://github.com/wyattjoh/pando/commit/f98173be8d46fa0966758cc52e70edf4369c2c7c))
+* **worktree:** resolve start collisions from observed tracking refs ([7d2cf50](https://github.com/wyattjoh/pando/commit/7d2cf5060ad6a49b4951610dcfc866c133960187))
+
 ## [0.3.0](https://github.com/wyattjoh/pando/compare/v0.2.0...v0.3.0) (2026-10-05)
 
 
