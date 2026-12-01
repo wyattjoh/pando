@@ -9,7 +9,7 @@ use crate::{
     config::GenerationSource,
     git::{
         self, BaseRef, BranchParent, BranchUpstream, HistoryObservation, NewBranchBase, PushPlan,
-        RemoteUpstream, Repository, StartOrigin,
+        RemoteFetchMappings, Repository, StartOrigin,
     },
     protocol, worktree_for_branch,
 };
@@ -109,18 +109,6 @@ impl<'repository> Snapshot<'repository> {
     /// Returns a remote-tracking identity pinned to this observation epoch.
     pub(crate) fn remote_commit(&self, reference: &str) -> Option<&str> {
         self.remote_commits.get(reference).map(String::as_str)
-    }
-
-    /// Returns the fetched identity of a branch on the selected remote.
-    fn remote_branch_commit(&self, remote: &str, branch: &str) -> Option<&str> {
-        self.remote_commit(&format!("{remote}/{branch}"))
-    }
-
-    /// Checks whether any configured remote tracks this branch.
-    fn has_remote_branch(&self, branch: &str) -> bool {
-        self.remotes
-            .iter()
-            .any(|remote| self.remote_branch_commit(remote, branch).is_some())
     }
 
     /// Validates a branch name through Git's canonical ref-name parser.
@@ -263,55 +251,65 @@ impl<'repository> Snapshot<'repository> {
         head: &str,
         configured: Option<&str>,
         config_source: Option<GenerationSource>,
-    ) -> Result<TargetSelection, PullRequestBaseError> {
-        let base = self
+    ) -> Result<PullRequestBase, PullRequestBaseError> {
+        let selection = self
             .select_target(requested, head, configured, config_source)
             .map_err(PullRequestBaseError::Target)?;
-        if base.branch == head {
+        let branch = &selection.branch;
+        if branch == head {
             return Err(PullRequestBaseError::SameAsHead);
         }
-        if self.local_commit(&base.branch).is_none() && !self.has_remote_branch(&base.branch) {
-            return Err(PullRequestBaseError::Unknown(base.branch));
+        let mappings = RemoteFetchMappings::observe(&self.repository.current().path)
+            .map_err(PullRequestBaseError::RemoteUnavailable)?;
+        let published: HashMap<_, _> = self
+            .remotes
+            .iter()
+            .filter_map(|remote| {
+                let tracking = mappings.tracking_branch(remote, branch)?;
+                self.remote_commit(&tracking)?;
+                Some((remote.clone(), tracking))
+            })
+            .collect();
+        // Keep the distinction between an unknown name and a known local or
+        // conventional tracking name which lacks publication proof.
+        if self.local_commit(branch).is_none()
+            && published.is_empty()
+            && !self
+                .remotes
+                .iter()
+                .any(|remote| self.remote_commit(&format!("{remote}/{branch}")).is_some())
+        {
+            return Err(PullRequestBaseError::Unknown(selection.branch));
         }
-        Ok(base)
+        Ok(PullRequestBase {
+            selection,
+            published,
+        })
     }
 
     /// The upstream can select a repository, but only the requested branch
     /// on that repository can satisfy the publication preflight.
     pub(crate) fn pull_request_repositories(
         &self,
-        base: &TargetSelection,
+        base: &PullRequestBase,
         head_push: &PushPlan,
     ) -> Result<PullRequestRepositories<'_>, PullRequestBaseError> {
-        let branch = &base.branch;
-        let upstream = self.remote_upstream(branch);
-        let remote = upstream.map_or(&head_push.remote, |upstream| &upstream.name);
+        let branch = &base.selection.branch;
+        let remote = self.remote_upstream(branch).unwrap_or(&head_push.remote);
         let base_url = self
             .remote_url(remote)
             .map_err(PullRequestBaseError::RemoteUnavailable)?;
         let head_url = self
             .remote_url(&head_push.remote)
             .map_err(PullRequestBaseError::RemoteUnavailable)?;
-        let tracking_name = format!("{remote}/{branch}");
-        let published = upstream
-            .filter(|upstream| upstream.remote_ref.strip_prefix("refs/heads/") == Some(branch))
-            .and_then(|upstream| {
-                self.remote_commit(upstream.tracking_ref.strip_prefix("refs/remotes/")?)
-            })
-            .or_else(|| {
-                // A custom fetch mapping may give a different branch the
-                // conventional tracking name. Don't count it in that case.
-                if upstream.is_some_and(|upstream| {
-                    upstream.tracking_ref.strip_prefix("refs/remotes/") == Some(&tracking_name)
-                }) {
-                    return None;
-                }
-                self.remote_commit(&tracking_name)
-            });
-        let published = published.ok_or_else(|| PullRequestBaseError::Unpublished {
-            branch: branch.clone(),
-            remote: remote.clone(),
-        })?;
+        let published = base
+            .published
+            .get(remote)
+            .and_then(|tracking| self.remote_commit(tracking))
+            .ok_or_else(|| PullRequestBaseError::Unpublished {
+                branch: branch.clone(),
+                remote: remote.to_owned(),
+            })?;
         Ok(PullRequestRepositories {
             base_remote: remote.to_owned(),
             base_url,
@@ -320,7 +318,7 @@ impl<'repository> Snapshot<'repository> {
         })
     }
 
-    fn remote_upstream(&self, branch: &str) -> Option<&RemoteUpstream> {
+    fn remote_upstream(&self, branch: &str) -> Option<&str> {
         match self.upstreams.get(branch)? {
             BranchUpstream::Remote(upstream) => Some(upstream),
             BranchUpstream::Local => None,
@@ -352,7 +350,7 @@ impl<'repository> Snapshot<'repository> {
         }
         if let Some(upstream) = self.remote_upstream(branch) {
             return Ok(PushResolution::Planned(PushPlan {
-                remote: upstream.name.clone(),
+                remote: upstream.to_owned(),
                 branch: branch.to_owned(),
                 set_upstream: false,
             }));
@@ -561,6 +559,11 @@ pub(crate) enum PullRequestBaseError {
     Unknown(String),
     Unpublished { branch: String, remote: String },
     RemoteUnavailable(anyhow::Error),
+}
+
+pub(crate) struct PullRequestBase {
+    pub(crate) selection: TargetSelection,
+    published: HashMap<String, String>,
 }
 
 pub(crate) struct PullRequestRepositories<'a> {

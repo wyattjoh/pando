@@ -358,7 +358,7 @@ fn execute(
     let TargetSelection {
         branch: base,
         source: base_source,
-    } = base_selection;
+    } = base_selection.selection;
     let mut resolved_provider =
         match provider::resolve(config.pr_provider, base_url, head_url, &head) {
             Ok(provider) => provider,
@@ -1106,7 +1106,7 @@ fn base_failure(error: PullRequestBaseError) -> PrOutcome {
         PullRequestBaseError::Unpublished { branch, remote } => (
             "pr.base_unpublished",
             format!(
-                "pull request base {branch:?} has no fetched tracking ref on remote {remote:?}; publish the base there with `git push -- {} {}`, or configure its upstream on another remote where that branch is published",
+                "pull request base {branch:?} has no unambiguously mapped fetched tracking ref on remote {remote:?}; check the remote's fetch refspecs, publish the base there with `git push -- {} {}`, or configure its upstream on another remote where that branch is published",
                 crate::protocol::shell_quote(&remote),
                 crate::protocol::shell_quote(&branch),
             ),

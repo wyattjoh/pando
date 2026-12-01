@@ -146,13 +146,16 @@ records the collapse, so a retry after a later failure never squashes twice.
 ### In-place merges from the primary worktree
 
 `merge` also runs from the primary worktree when a topic branch is checked
-out there directly, with no linked worktree of its own. It rebases and
-fast-forwards exactly as usual, then switches the primary worktree to the
-target branch and **keeps** the topic branch. Nothing is removed, so
+out there directly, with no linked worktree of its own. It rebases as usual,
+switches the primary worktree to the target branch for the fast-forward, and
+**keeps** the topic branch. Nothing is removed, so
 `pre-remove` hooks do not run, `--no-remove` has no additional effect, and no
 destination is written to stdout. The plan/context reports `in_place: true`.
-Running it from the primary worktree while the target branch itself is checked
-out fails with `merge.nothing_to_merge`. If another worktree already has the
+Starting a new merge with the target already checked out fails with
+`merge.nothing_to_merge`. If an interrupted merge already switched this primary
+worktree to the target, use `merge.retry` or repeat the original flags there.
+Both validated branch tips must still match, and the checkout must name the
+target, not just point to the same commit. If another worktree already has the
 target checked out, the primary worktree cannot switch to it and the merge
 fails with `merge.target_unavailable` (`problem: checked_out_elsewhere`).
 
@@ -226,9 +229,10 @@ record changes. After a conflict, stage the resolution and repeat the same
 
 Pando uses Git's merge backend for restacks and disables `rebase.rebaseMerges`
 and `rebase.updateRefs`: it replays a flat pick sequence without rewriting
-other branches. Ordinary rebases still honor Git configuration. On a conflict
-retry, Pando checks the
-reflog, the completed picks, the stopped commit, and the remaining picks
+other branches. It keeps commits that become empty so retry can verify one
+commit per pick. These commits count toward squash and are kept with
+`--no-squash`. Ordinary rebases still honor Git configuration. On a conflict
+retry, Pando checks the reflog, the completed picks, the stopped commit, and the remaining picks
 against the pinned replay. Stage the resolution without editing the replay
 commands or running `git rebase --skip` or `git rebase --continue` yourself.
 

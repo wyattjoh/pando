@@ -467,7 +467,7 @@ impl<'cwd> LifecycleMutation<'cwd> {
 
     pub(crate) fn fast_forward(self, branch: &str, output: LifecycleOutput) -> Result<String> {
         self.run(
-            &["merge", "--ff-only", branch],
+            &["merge", "--ff-only", &format!("refs/heads/{branch}")],
             "fast-forward merge",
             output,
         )
@@ -495,12 +495,16 @@ impl<'cwd> LifecycleMutation<'cwd> {
         output: LifecycleOutput,
     ) -> Result<String> {
         let mut args = vec!["--onto", target, parent_tip];
-        // The pinned proof expects flat picks, and only the topic may move.
+        // Keep one commit per pinned pick, even when the target already has
+        // its changes. The retry proof must not mistake a skip for progress.
         args.extend([
             "--merge",
             "--no-fork-point",
             "--no-update-refs",
             "--no-rebase-merges",
+            "--reapply-cherry-picks",
+            "--keep-empty",
+            "--empty=keep",
         ]);
         if autostash {
             args.push("--autostash");
@@ -977,6 +981,14 @@ impl<'cwd> RepositoryObservation<'cwd> {
         worktree_identity(self.cwd)
     }
 
+    pub(crate) fn branch_is_checked_out(self, branch: &str) -> bool {
+        git_stdout(
+            self.cwd,
+            ["symbolic-ref", "--quiet", "--no-recurse", "HEAD"],
+        )
+        .is_ok_and(|head| head == format!("refs/heads/{branch}"))
+    }
+
     pub(crate) fn is_ignored(self, path: &Path) -> Result<bool> {
         is_ignored(self.cwd, path)
     }
@@ -1251,14 +1263,7 @@ pub(crate) struct BranchRecord {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum BranchUpstream {
     Local,
-    Remote(RemoteUpstream),
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct RemoteUpstream {
-    pub(crate) name: String,
-    pub(crate) remote_ref: String,
-    pub(crate) tracking_ref: String,
+    Remote(String),
 }
 
 /// A repository's worktrees together with its local branches.
@@ -1327,7 +1332,7 @@ fn discover_branch_refs(cwd: &Path) -> Result<(Vec<BranchRecord>, Vec<String>)> 
         cwd,
         [
             "for-each-ref",
-            "--format=%(objectname)%00%(refname:lstrip=2)%00%(upstream:remotename)%00%(upstream:remoteref)%00%(upstream)%00",
+            "--format=%(objectname)%00%(refname:lstrip=2)%00%(upstream:remotename)%00",
             "refs/heads",
         ],
     )
@@ -1388,20 +1393,16 @@ fn parse_branch_refs(bytes: &[u8]) -> (Vec<BranchRecord>, Vec<String>) {
         if head_field.is_empty() {
             break;
         }
-        let (Some(branch_field), Some(remote_name), Some(remote_ref), Some(tracking_ref)) =
-            (fields.next(), fields.next(), fields.next(), fields.next())
-        else {
+        let (Some(branch_field), Some(remote_name)) = (fields.next(), fields.next()) else {
             break;
         };
         let head = String::from_utf8_lossy(head_field).into_owned();
         let upstream = match remote_name {
             b"." => Some(BranchUpstream::Local),
             b"" => None,
-            _ => Some(BranchUpstream::Remote(RemoteUpstream {
-                name: String::from_utf8_lossy(remote_name).into_owned(),
-                remote_ref: String::from_utf8_lossy(remote_ref).into_owned(),
-                tracking_ref: String::from_utf8_lossy(tracking_ref).into_owned(),
-            })),
+            _ => Some(BranchUpstream::Remote(
+                String::from_utf8_lossy(remote_name).into_owned(),
+            )),
         };
         match std::str::from_utf8(branch_field) {
             Ok(branch) => records.push(BranchRecord {
@@ -1740,6 +1741,149 @@ fn configured_remote_urls(cwd: &Path) -> Result<(Vec<String>, HashMap<String, St
     let mut remotes: Vec<_> = remote_urls.keys().cloned().collect();
     remotes.sort();
     Ok((remotes, remote_urls))
+}
+
+/// One batched observation of effective remote fetch configuration. Only PR
+/// planning needs it; other snapshots need not read these mappings.
+#[derive(Default)]
+pub(crate) struct RemoteFetchMappings(HashMap<String, Vec<FetchRefspec>>);
+
+impl RemoteFetchMappings {
+    pub(crate) fn observe(cwd: &Path) -> Result<Self> {
+        let output = run_git(
+            cwd,
+            ["config", "--null", "--get-regexp", r"^remote\..*\.fetch$"],
+        )
+        .context("failed to read remote fetch mappings")?;
+        if output.status.code() == Some(1) && output.stderr.is_empty() {
+            return Ok(Self::default());
+        }
+        ensure_success(&output, "reading remote fetch mappings")?;
+        let mut mappings = HashMap::<String, Vec<FetchRefspec>>::new();
+        for entry in output.stdout.split(|byte| *byte == 0) {
+            let mut fields = entry.splitn(2, |byte| *byte == b'\n');
+            let (Some(key), Some(value)) = (fields.next(), fields.next()) else {
+                continue;
+            };
+            let Some(remote) = std::str::from_utf8(key)
+                .ok()
+                .and_then(|key| key.strip_prefix("remote.")?.strip_suffix(".fetch"))
+            else {
+                continue;
+            };
+            if let Some(refspec) = FetchRefspec::parse(value) {
+                mappings.entry(remote.to_owned()).or_default().push(refspec);
+            }
+        }
+        Ok(Self(mappings))
+    }
+
+    /// Proves a unique source and destination among the remote's active
+    /// mappings. A spelling alone is not evidence that Git fetched that branch.
+    pub(crate) fn tracking_branch(&self, remote: &str, branch: &str) -> Option<String> {
+        let specs = self.0.get(remote)?;
+        let source = format!("refs/heads/{branch}");
+        let source = source.as_bytes();
+        let excluded = |name: &[u8]| {
+            specs.iter().any(|spec| match spec {
+                FetchRefspec::Exclude(pattern) => pattern.capture(name).is_some(),
+                FetchRefspec::Map { .. } => false,
+            })
+        };
+        if excluded(source) {
+            return None;
+        }
+        let mappings = || {
+            specs.iter().filter_map(|spec| match spec {
+                FetchRefspec::Map {
+                    source,
+                    destination,
+                } => Some((source, destination)),
+                FetchRefspec::Exclude(_) => None,
+            })
+        };
+        let mut destinations = mappings().filter_map(|(from, to)| from.map_to(source, to));
+        let destination = destinations.next()?;
+        if destinations.any(|other| other != destination)
+            || mappings()
+                .filter_map(|(from, to)| to.map_to(&destination, from))
+                .any(|other| other != source && !excluded(&other))
+        {
+            return None;
+        }
+        std::str::from_utf8(destination.strip_prefix(b"refs/remotes/")?)
+            .ok()
+            .map(str::to_owned)
+    }
+}
+
+enum FetchRefspec {
+    Map {
+        source: RefPattern,
+        destination: RefPattern,
+    },
+    Exclude(RefPattern),
+}
+
+impl FetchRefspec {
+    fn parse(value: &[u8]) -> Option<Self> {
+        // Git ref names may contain non-UTF-8 bytes. Match on bytes so a
+        // non-UTF-8 source still competes for a UTF-8 destination.
+        if let Some(source) = value.strip_prefix(b"^") {
+            return Some(Self::Exclude(RefPattern::parse(source)));
+        }
+        let mut fields = value
+            .strip_prefix(b"+")
+            .unwrap_or(value)
+            .splitn(2, |b| *b == b':');
+        let source = RefPattern::parse(fields.next()?);
+        let destination = fields.next()?;
+        if destination.is_empty() {
+            return None; // Fetches to FETCH_HEAD only.
+        }
+        let mut destination = RefPattern::parse(destination);
+        // Git expands an exact `remotes/...` destination to `refs/remotes/...`.
+        // Wildcard destinations are used verbatim.
+        if destination.suffix.is_none() && destination.prefix.starts_with(b"remotes/") {
+            destination.prefix.splice(..0, b"refs/".iter().copied());
+        }
+        Some(Self::Map {
+            source,
+            destination,
+        })
+    }
+}
+
+struct RefPattern {
+    prefix: Vec<u8>,
+    suffix: Option<Vec<u8>>,
+}
+
+impl RefPattern {
+    fn parse(bytes: &[u8]) -> Self {
+        let mut parts = bytes.splitn(2, |byte| *byte == b'*');
+        Self {
+            prefix: parts.next().unwrap_or_default().to_vec(),
+            suffix: parts.next().map(<[u8]>::to_vec),
+        }
+    }
+
+    fn capture<'name>(&self, name: &'name [u8]) -> Option<&'name [u8]> {
+        match &self.suffix {
+            Some(suffix) => name
+                .strip_prefix(self.prefix.as_slice())?
+                .strip_suffix(suffix.as_slice()),
+            None => (name == self.prefix).then_some(b""),
+        }
+    }
+
+    fn map_to(&self, name: &[u8], to: &Self) -> Option<Vec<u8>> {
+        let capture = self.capture(name)?;
+        Some(match &to.suffix {
+            Some(suffix) => [to.prefix.as_slice(), capture, suffix.as_slice()].concat(),
+            None => to.prefix.clone(),
+        })
+    }
 }
 
 /// The remote-tracking ref a new branch is cut from.
@@ -2107,8 +2251,8 @@ fn restack_progress_matches(
     let mut rewrites = rewritten.lines();
     let mut commits = history.lines();
     let mut previous = target_tip;
-    // An already processed pick must have produced the next commit on HEAD's
-    // chain. A skip (including an indistinguishable empty drop) is not proof.
+    // Each completed pick must produce the next commit on HEAD's chain.
+    // A skip or a drop by an older restack is not proof.
     for &original in completed {
         let Some(((old, new), (commit, parent))) = rewrites
             .next()
@@ -3172,7 +3316,7 @@ mod tests {
 
     #[test]
     fn parses_nul_delimited_branch_refs() {
-        let input = b"aaaa\0feature/a\0fork/team\0refs/heads/feature/a\0refs/remotes/fork/team/feature/a\0\nbbbb\0main\0.\0refs/heads/trunk\0refs/heads/trunk\0\ncccc\0trunk\0\0\0\0\n";
+        let input = b"aaaa\0feature/a\0fork/team\0\nbbbb\0main\0.\0\ncccc\0trunk\0\0\n";
 
         let (records, excluded) = parse_branch_refs(input);
 
@@ -3182,11 +3326,7 @@ mod tests {
         assert_eq!(records[0].head, "aaaa");
         assert_eq!(
             records[0].upstream,
-            Some(super::BranchUpstream::Remote(super::RemoteUpstream {
-                name: "fork/team".into(),
-                remote_ref: "refs/heads/feature/a".into(),
-                tracking_ref: "refs/remotes/fork/team/feature/a".into(),
-            }))
+            Some(super::BranchUpstream::Remote("fork/team".into()))
         );
         assert_eq!(records[1].upstream, Some(super::BranchUpstream::Local));
         assert_eq!(records[2].upstream, None);
@@ -3206,7 +3346,7 @@ mod tests {
     fn excludes_non_utf8_branch_names_without_dropping_them_silently() {
         let mut input = b"aaaa\0".to_vec();
         input.extend_from_slice(&[0xFF, 0xFE]);
-        input.extend_from_slice(b"\0\0\0\0\n");
+        input.extend_from_slice(b"\0\0\n");
 
         let (records, excluded) = parse_branch_refs(&input);
 

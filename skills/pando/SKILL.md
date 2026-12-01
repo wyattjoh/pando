@@ -265,8 +265,8 @@ and `parent_branch` if recorded. `pr.parent_unavailable` requires an
 explicit base or a repaired or unset record.
 The base repository comes from the base branch's upstream remote, or from the
 head remote if there is no remote upstream. Before pushing the head, Pando
-requires a fetched tracking ref for the exact base on that remote. Pando never
-pushes or fetches the base. See the [PR reference](references/commands/pr.md) for typed errors and
+requires that remote's fetch refspecs to map the exact base unambiguously to an
+existing tracking ref. Pando never pushes or fetches the base. See the [PR reference](references/commands/pr.md) for typed errors and
 head remote selection, including `input.remote` for publishing to a fork.
 
 `pr.provider` defaults to `auto`: github.com uses `gh`, while another host uses
@@ -317,8 +317,10 @@ reconcile the lineage and repeat the original flags instead. Pando serializes
 lineage changes within one repository: `merge.busy` can block integration,
 while `merge.cleanup_failed` can block reparenting after landing. Wait for the
 other operation and follow `merge.retry` with the pinned input. The retry
-reuses completed validation only for the exact journaled source and target. If the parent
-was squash-merged on the forge, Pando cannot detect it; use `--into <target>`
+reuses completed validation only for the exact journaled source and target,
+including after an in-place merge has switched the primary worktree to the
+target. If the parent was squash-merged on the forge, Pando cannot detect it;
+use `--into <target>`
 to choose the landing branch explicitly.
 
 `merge` collapses the topic into one commit after any rebase and before the

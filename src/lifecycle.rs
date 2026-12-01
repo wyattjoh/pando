@@ -568,6 +568,8 @@ struct MergePlan {
     pub needs_rebase: bool,
     pub(crate) squash: squash::Assessment,
     resuming_squash: bool,
+    /// A validated in-place retry already on the exact target checkout.
+    resuming_on_target: bool,
     integration: merge_machine::IntegrationRecovery,
     /// Typed lifecycle effects. Planning never attempts or completes one.
     effects: MergeEffects,
@@ -1000,11 +1002,13 @@ fn restack_needs_start(
             Err(unproven())
         };
     }
-    if repository.current_branch().ok() != Some(state.source_branch.as_str()) {
-        return Err(unproven());
-    }
+    // Integration preflight already verified the exact refs and the allowed
+    // checkout. An in-place retry may have switched to the target since then.
     if state.validated_source.is_some() && state.validated_target.is_some() {
         return Ok(false);
+    }
+    if repository.current_branch().ok() != Some(state.source_branch.as_str()) {
+        return Err(unproven());
     }
     let checkpoint = state.restack.as_ref().ok_or_else(unproven)?;
     match &state.squash {
@@ -1196,15 +1200,21 @@ fn plan_merge(
             ),
         ));
     }
-    let source_commit = merge_target.source_commit;
+    let checkout_commit = merge_target.source_commit;
+    let source_commit = if journal
+        .as_ref()
+        .is_some_and(|s| s.validated_source.is_some())
+    {
+        // An in-place merge can leave HEAD on the target while the validated
+        // source still exists as a separate local branch.
+        snapshot.local_commit(&source).map(str::to_owned).ok_or_else(|| {
+            preflight(PreflightFailureKind::StalePlan, "the journaled source branch no longer exists; restore it or reconcile the lifecycle journal")
+        })?
+    } else {
+        checkout_commit.clone()
+    };
     let target_commit = merge_target.target_commit;
     let integration = match &journal {
-        Some(state)
-            if state.validated_source.is_some()
-                && snapshot.local_commit(&source) != Some(source_commit.as_str()) =>
-        {
-            merge_machine::IntegrationRecovery::StaleSource
-        }
         Some(state) => state.observe_integration(
             HistoryObservation::new(primary),
             &source_commit,
@@ -1236,12 +1246,26 @@ fn plan_merge(
     let cleanup_pending = integration == merge_machine::IntegrationRecovery::Completed;
     let validation_pending_integration =
         integration == merge_machine::IntegrationRecovery::ValidatedPendingFastForward;
-    if validation_pending_integration
-        && (rebase_active || dirty || repository.current_branch().ok() != Some(source.as_str()))
+    let checkout = repository.current_branch().ok();
+    let resuming_on_target = (validation_pending_integration || cleanup_pending)
+        && in_place
+        && checkout == Some(target.as_str());
+    let (checkout_branch, checkout_tip) = if resuming_on_target {
+        (&target, &target_commit)
+    } else {
+        (&source, &source_commit)
+    };
+    if (validation_pending_integration || cleanup_pending)
+        && (rebase_active
+            || (validation_pending_integration && dirty)
+            || checkout != Some(checkout_branch.as_str())
+            || &checkout_commit != checkout_tip
+            || !RepositoryObservation::new(&repository.current().path)
+                .branch_is_checked_out(checkout_branch))
     {
         return Err(preflight(
             PreflightFailureKind::StalePlan,
-            "the topic worktree no longer matches the validated checkout; restore it or reconcile the lifecycle journal",
+            "the worktree no longer matches the validated checkout; restore it or reconcile the lifecycle journal",
         ));
     }
     let rebase_upstream = match &journal {
@@ -1402,6 +1426,7 @@ fn plan_merge(
         needs_rebase,
         squash,
         resuming_squash,
+        resuming_on_target,
         integration,
         effects,
     })
@@ -2969,8 +2994,18 @@ fn revalidate_post_rebase_squash(
     target: &str,
     changes: journaled_merge::ChangePolicy,
 ) -> std::result::Result<PostRebaseSquash, SquashRevalidationFailure> {
+    // A resumed rebase was detached at preflight. Git must have reattached
+    // the topic before we assess the final history or generate a message.
+    let repository = RepositoryObservation::new(&plan.repository.current().path)
+        .repository()
+        .map_err(SquashRevalidationFailure::Stale)?;
+    if repository.current_branch().ok() != Some(plan.context.source_branch.as_str()) {
+        return Err(SquashRevalidationFailure::Stale(anyhow::anyhow!(
+            "the checkout no longer names the journaled topic before squash"
+        )));
+    }
     match squash::assess(squash::AssessRequest {
-        repository: &plan.repository,
+        repository: &repository,
         config: &plan.config,
         target,
         preview_upstream: None,
@@ -3367,18 +3402,32 @@ fn run_integration_step(
     let current = plan.repository.current();
     let current_history = HistoryObservation::new(&current.path);
     let target_history = HistoryObservation::new(&plan.target_worktree);
-    if !current_history
-        .head_commit()
-        .is_ok_and(|head| head == candidate)
-        || !target_history
-            .commit(&plan.context.source_branch)
-            .is_ok_and(|head| head == candidate)
-        || !target_history
-            .commit(&plan.context.target_branch)
-            .is_ok_and(|head| head == validated_target)
-        || !target_history
-            .is_ancestor(validated_target, candidate)
-            .unwrap_or(false)
+    let (source, target) = (&state.source_branch, &state.target_branch);
+    let refs_match = || {
+        target_history
+            .commit(&format!("refs/heads/{source}"))
+            .is_ok_and(|tip| tip == candidate)
+            && target_history
+                .commit(&format!("refs/heads/{target}"))
+                .is_ok_and(|tip| tip == validated_target)
+            && target_history
+                .is_ancestor(validated_target, candidate)
+                .unwrap_or(false)
+    };
+    let (checkout_branch, checkout_tip) = if plan.resuming_on_target {
+        (target, validated_target)
+    } else {
+        (source, candidate)
+    };
+    if !RepositoryObservation::new(&current.path).branch_is_checked_out(checkout_branch)
+        || !current_history
+            .head_commit()
+            .is_ok_and(|head| head == checkout_tip)
+        || (plan.context.in_place
+            && current_history
+                .status()
+                .map_or(true, |status| status.is_dirty()))
+        || !refs_match()
     {
         return Err(DriverStepFailure::new(
             MergeExecutionFailureKind::StalePlan,
@@ -3389,14 +3438,13 @@ fn run_integration_step(
     // fast-forwarding, using the same bounded observation as preflight.
     let snapshot = Snapshot::observe(&plan.repository)
         .map_err(|error| DriverStepFailure::new(MergeExecutionFailureKind::StalePlan, error))?;
-    let (source, target) = (&state.source_branch, &state.target_branch);
     if let Some(child) = snapshot.child_on_parent_path(source, target) {
         return Err(DriverStepFailure::new(
             MergeExecutionFailureKind::StalePlan,
             parent_cycle_message(source, target, child, true),
         ));
     }
-    if plan.context.in_place {
+    if plan.context.in_place && !plan.resuming_on_target {
         observe_merge_git(
             observations,
             &format!("Switching to {}...", state.target_branch),
@@ -3413,16 +3461,9 @@ fn run_integration_step(
         .worktrees
         .iter()
         .any(|worktree| worktree.path == current.path)
-        || refreshed_repository.current_branch().ok() != Some(state.target_branch.as_str())
-        || !target_history
-            .commit(&state.source_branch)
-            .is_ok_and(|head| head == candidate)
-        || !target_history
-            .commit(&state.target_branch)
-            .is_ok_and(|head| head == validated_target)
-        || !target_history
-            .is_ancestor(validated_target, candidate)
-            .unwrap_or(false)
+        || refreshed_repository.current().head.as_deref() != Some(validated_target)
+        || !RepositoryObservation::new(&plan.target_worktree).branch_is_checked_out(target)
+        || !refs_match()
     {
         return Err(DriverStepFailure::new(
             MergeExecutionFailureKind::StalePlan,
@@ -3584,9 +3625,17 @@ fn execute_merge(
     let target_mutation = LifecycleMutation::new(&plan.target_worktree);
     if !current_history
         .head_commit()
-        .is_ok_and(|head| head == plan.context.source_commit)
+        .is_ok_and(|head| Some(head.as_str()) == current.head.as_deref())
+        || (plan.integration == merge_machine::IntegrationRecovery::Completed
+            && !RepositoryObservation::new(&current.path).branch_is_checked_out(
+                if plan.resuming_on_target {
+                    &plan.context.target_branch
+                } else {
+                    &plan.context.source_branch
+                },
+            ))
         || !target_history
-            .commit(&plan.context.target_branch)
+            .commit(&format!("refs/heads/{}", plan.context.target_branch))
             .is_ok_and(|head| head == plan.context.target_commit)
         || (!plan.context.rebase_active
             && !plan.resuming_squash
