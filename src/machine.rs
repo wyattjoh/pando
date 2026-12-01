@@ -469,16 +469,15 @@ pub fn remove(request_mode: bool, branches: Vec<String>, force: bool, dry_run: b
 ///
 /// Panics if a recorded lifecycle phase was not planned, which the effect list
 /// above makes impossible.
-#[allow(clippy::too_many_lines, clippy::fn_params_excessive_bools)]
-pub fn merge(
-    request_mode: bool,
-    no_rebase: bool,
-    no_remove: bool,
-    no_squash: bool,
-    dry_run: bool,
-) -> Result<()> {
+#[allow(clippy::too_many_lines)]
+pub fn merge(request_mode: bool, input: crate::lifecycle::MergeInput) -> Result<()> {
     let (id, input) = if request_mode {
-        if no_rebase || no_remove || no_squash || dry_run {
+        if input.no_rebase
+            || input.no_remove
+            || input.no_squash
+            || input.dry_run
+            || input.into.is_some()
+        {
             return emit_err(
                 "merge",
                 None,
@@ -499,15 +498,7 @@ pub fn merge(
             Err(e) => return emit_err("merge", None, "json.invalid_request", e),
         }
     } else {
-        (
-            None,
-            crate::lifecycle::MergeInput {
-                no_rebase,
-                no_remove,
-                no_squash,
-                dry_run,
-            },
-        )
+        (None, input)
     };
     let outcome = crate::lifecycle::execute_merge_request(&input);
     let failed = outcome.result.is_err();

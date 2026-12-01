@@ -118,6 +118,18 @@ pub(crate) struct PreparedMerge {
 }
 
 impl PreparedMerge {
+    pub(crate) fn target_description(&self) -> Option<String> {
+        let context = &self.plan.context;
+        matches!(context.target_source, super::MergeTargetSource::Argument).then(|| {
+            format!(
+                "{} {:?} ({})",
+                context.target_source.subject(),
+                context.target_branch,
+                context.target_source.origin()
+            )
+        })
+    }
+
     #[must_use]
     pub(crate) fn run(self, observations: &mut Observations) -> MergeOutcome {
         run_prepared_merge(
@@ -301,11 +313,7 @@ impl Observations {
 /// Performs read-only planning and returns at most one ordered requirement.
 #[must_use]
 pub(crate) fn prepare(request: MergeRequest) -> Preparation {
-    let plan = match plan_merge(
-        request.input.policy(),
-        request.changes,
-        !request.input.dry_run,
-    ) {
+    let plan = match plan_merge(&request.input, request.changes, !request.input.dry_run) {
         Ok(plan) => plan,
         Err(error) => return Preparation::Complete(merge_preflight_outcome(&error)),
     };

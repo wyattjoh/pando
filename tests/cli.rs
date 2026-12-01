@@ -1683,6 +1683,186 @@ fn merge_reports_a_rebase_conflict_and_resumes_without_an_editor() {
 }
 
 #[test]
+fn json_merge_into_dry_run_selects_requested_local_target() {
+    let repo = Repository::new();
+    git(&repo.main, ["branch", "integration"]);
+    let request = serde_json::json!({
+        "schema_version": 1,
+        "input": {"into": "integration", "dry_run": true}
+    });
+    let output = json_command(
+        &repo.linked,
+        &["merge", "--input-output", "json"],
+        Some(&request),
+    );
+    assert!(!output.status.success());
+    let value = assert_json_pure(&output);
+    assert_eq!(value["error"]["code"], "merge.target_unavailable");
+    assert_eq!(value["context"]["target_branch"], "integration");
+    assert_eq!(value["context"]["target_source"], "argument");
+}
+
+#[test]
+fn merge_into_dry_runs_report_argument_without_mutation() {
+    let repo = Repository::new();
+    git(&repo.main, ["switch", "-c", "integration"]);
+    commit_feature_change(&repo);
+    let before = git_output(&repo.main, ["rev-parse", "HEAD"]);
+    let human = Command::cargo_bin("pando")
+        .unwrap()
+        .args(["merge", "--into", "integration", "--dry-run"])
+        .current_dir(&repo.linked)
+        .env("HOME", repo.temp.path())
+        .env("XDG_CONFIG_HOME", repo.temp.path())
+        .output()
+        .unwrap();
+    assert!(
+        human.status.success(),
+        "{}",
+        String::from_utf8_lossy(&human.stderr)
+    );
+    assert_eq!(human.stdout, b"");
+    let stderr = String::from_utf8_lossy(&human.stderr);
+    assert!(
+        stderr.contains("requested target branch") && stderr.contains("from --into"),
+        "{stderr}"
+    );
+    let request =
+        serde_json::json!({"schema_version": 1, "input": {"into": "integration", "dry_run": true}});
+    let output = json_command(
+        &repo.linked,
+        &["merge", "--input-output", "json"],
+        Some(&request),
+    );
+    assert!(output.status.success());
+    let value = assert_json_pure(&output);
+    assert_eq!(value["context"]["target_branch"], "integration");
+    assert_eq!(value["context"]["target_source"], "argument");
+    assert_eq!(git_output(&repo.main, ["rev-parse", "HEAD"]), before);
+    assert!(repo.linked.exists());
+}
+
+#[test]
+fn merge_into_overrides_configuration_and_lands_in_target_worktree() {
+    let repo = Repository::new();
+    git(&repo.main, ["switch", "-c", "integration"]);
+    commit_feature_change(&repo);
+    let xdg = tempfile::tempdir().unwrap();
+    fs::create_dir_all(xdg.path().join("pando")).unwrap();
+    fs::write(
+        xdg.path().join("pando/config.yaml"),
+        "worktrees:\n  target-branch: missing-global\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.linked.join(".pando.yaml"),
+        "worktrees:\n  target-branch: missing-shared\n",
+    )
+    .unwrap();
+    git(&repo.linked, ["add", ".pando.yaml"]);
+    git(&repo.linked, ["commit", "-m", "configure target"]);
+    write_ignored_local_config(&repo, "worktrees:\n  target-branch: missing-local\n");
+    let output = Command::cargo_bin("pando")
+        .unwrap()
+        .args(["merge", "--into", "integration", "--no-squash"])
+        .current_dir(&repo.linked)
+        .env("HOME", repo.temp.path())
+        .env("XDG_CONFIG_HOME", xdg.path())
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let mut expected = repo
+        .main
+        .canonicalize()
+        .unwrap()
+        .as_os_str()
+        .as_bytes()
+        .to_vec();
+    expected.push(b'\n');
+    assert_eq!(output.stdout, expected);
+    assert!(String::from_utf8_lossy(&output.stderr).contains("requested target branch"));
+    assert_eq!(
+        git_output(&repo.main, ["log", "-1", "--format=%s"]),
+        "configure target"
+    );
+}
+
+#[test]
+fn merge_into_rejects_unknown_remote_only_and_self_targets() {
+    let repo = Repository::new();
+    git(
+        &repo.main,
+        ["update-ref", "refs/remotes/origin/remote-only", "HEAD"],
+    );
+    for target in ["missing", "remote-only", "feature"] {
+        let request =
+            serde_json::json!({"schema_version": 1, "input": {"into": target, "dry_run": true}});
+        let output = json_command(
+            &repo.linked,
+            &["merge", "--input-output", "json"],
+            Some(&request),
+        );
+        assert!(!output.status.success());
+        let value = assert_json_pure(&output);
+        assert_eq!(value["error"]["code"], "merge.invalid_target");
+        assert!(
+            value["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("git branch")
+        );
+    }
+    write_ignored_local_config(&repo, "worktrees:\n  target-branch: missing\n");
+    let output = json_command_with_env(
+        &repo.linked,
+        &["merge", "--output", "json"],
+        None,
+        &[
+            ("HOME", repo.temp.path()),
+            ("XDG_CONFIG_HOME", repo.temp.path()),
+        ],
+    );
+    assert!(!output.status.success());
+    assert_eq!(
+        assert_json_pure(&output)["error"]["code"],
+        "merge.invalid_target"
+    );
+}
+
+#[test]
+fn merge_into_from_primary_switches_to_target() {
+    let repo = Repository::new();
+    git(&repo.main, ["branch", "integration"]);
+    git(&repo.main, ["switch", "-c", "primary-topic"]);
+    fs::write(repo.main.join("topic.txt"), "topic\n").unwrap();
+    git(&repo.main, ["add", "topic.txt"]);
+    git(&repo.main, ["commit", "-m", "primary topic"]);
+    let output = Command::cargo_bin("pando")
+        .unwrap()
+        .args(["merge", "--into", "integration"])
+        .current_dir(&repo.main)
+        .env("HOME", repo.temp.path())
+        .env("XDG_CONFIG_HOME", repo.temp.path())
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(output.stdout, b"");
+    assert!(String::from_utf8_lossy(&output.stderr).contains("requested target branch"));
+    assert_eq!(
+        git_output(&repo.main, ["branch", "--show-current"]),
+        "integration"
+    );
+}
+
+#[test]
 fn json_merge_help_derives_request_result_and_catalogs_from_lifecycle_types() {
     let repo = Repository::new();
     let output = json_command(&repo.linked, &["merge", "--help", "--output", "json"], None);
@@ -1690,19 +1870,21 @@ fn json_merge_help_derives_request_result_and_catalogs_from_lifecycle_types() {
     let value = assert_json_pure(&output);
     let result = &value["result"];
     let request_schema = serde_json::to_string(&result["request_schema"]).unwrap();
-    for field in ["no_rebase", "no_remove", "no_squash", "dry_run"] {
+    for field in ["into", "no_rebase", "no_remove", "no_squash", "dry_run"] {
         assert!(request_schema.contains(field), "{request_schema}");
     }
     let result_schema = serde_json::to_string(&result["result_schema"]).unwrap();
     for outcome in ["dry_run", "in_place", "removed", "retained"] {
         assert!(result_schema.contains(outcome), "{result_schema}");
     }
-    assert!(
-        result["error_codes"]
-            .as_array()
-            .unwrap()
-            .contains(&serde_json::json!("merge.validation_failed"))
-    );
+    for code in ["merge.validation_failed", "merge.invalid_target"] {
+        assert!(
+            result["error_codes"]
+                .as_array()
+                .unwrap()
+                .contains(&serde_json::json!(code))
+        );
+    }
     assert!(
         result["actions"]
             .as_array()
@@ -1753,7 +1935,7 @@ fn json_merge_reports_incomplete_rebase_effect_and_resumes_pinned_journal() {
     git(&repo.linked, ["commit", "-m", "feature edits readme"]);
     let request = serde_json::json!({
         "schema_version": 1,
-        "input": {"no_remove": true, "no_squash": true}
+        "input": {"into": "main", "no_remove": true, "no_squash": true}
     });
 
     let conflicted = json_command(
@@ -1777,6 +1959,21 @@ fn json_merge_reports_incomplete_rebase_effect_and_resumes_pinned_journal() {
     assert_eq!(value["context"]["policy"]["no_remove"], true);
     assert_eq!(value["context"]["policy"]["no_squash"], true);
     let retry = &value["next_steps"][0]["invocation"];
+    assert_eq!(retry["stdin"]["input"]["into"], "main");
+    for into in [serde_json::Value::Null, serde_json::json!("other")] {
+        let mut changed = request.clone();
+        changed["input"]["into"] = into;
+        let refused = json_command(
+            &repo.linked,
+            &["merge", "--input-output", "json"],
+            Some(&changed),
+        );
+        assert!(!refused.status.success());
+        assert_eq!(
+            assert_json_pure(&refused)["error"]["code"],
+            "merge.policy_conflict"
+        );
+    }
     assert_eq!(retry["stdin"]["input"]["no_rebase"], false);
     assert_eq!(retry["stdin"]["input"]["no_remove"], true);
     assert_eq!(retry["stdin"]["input"]["no_squash"], true);
@@ -1811,6 +2008,40 @@ fn json_merge_reports_incomplete_rebase_effect_and_resumes_pinned_journal() {
     assert_eq!(
         fs::read_to_string(repo.main.join("README.md")).unwrap(),
         "resolved\n"
+    );
+}
+
+#[test]
+fn merge_retry_rejects_adding_into_to_an_unqualified_journal() {
+    let repo = Repository::new();
+    fs::write(repo.main.join("README.md"), "main version\n").unwrap();
+    git(&repo.main, ["add", "README.md"]);
+    git(&repo.main, ["commit", "-m", "main edit"]);
+    fs::write(repo.linked.join("README.md"), "topic version\n").unwrap();
+    git(&repo.linked, ["add", "README.md"]);
+    git(&repo.linked, ["commit", "-m", "topic edit"]);
+    let original = serde_json::json!({"schema_version": 1, "input": {"no_squash": true}});
+    let output = json_command(
+        &repo.linked,
+        &["merge", "--input-output", "json"],
+        Some(&original),
+    );
+    assert!(!output.status.success());
+    assert_eq!(
+        assert_json_pure(&output)["error"]["code"],
+        "merge.rebase_conflict"
+    );
+    let changed =
+        serde_json::json!({"schema_version": 1, "input": {"no_squash": true, "into": "main"}});
+    let output = json_command(
+        &repo.linked,
+        &["merge", "--input-output", "json"],
+        Some(&changed),
+    );
+    assert!(!output.status.success());
+    assert_eq!(
+        assert_json_pure(&output)["error"]["code"],
+        "merge.policy_conflict"
     );
 }
 

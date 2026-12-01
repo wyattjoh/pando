@@ -24,7 +24,7 @@ often "work":
 | `git worktree add ...` / `git checkout -b ...` | `pando switch [--dry-run] [branch]`, or `pando create [--dry-run] <branch>` to skip the new-branch confirmation | Applies the branch-resolution order, the configured root, and post-create hooks/trust |
 | `git commit -m "<message you wrote>"` | `pando commit --input-output json` (omit a message in the request to let the **configured generator** write it) | If the user didn't give you a message, do not invent one yourself — let the generator write it. Only supply a literal message when the user gave you that exact text |
 | `git worktree remove ...` | `pando remove [--force] [--dry-run] [branch...]`, or `pando clean` to pick interactively | Keeps the local branch ref; runs `pre-remove` hooks |
-| `git merge ...` / `git rebase ...` onto the target | `pando merge [--no-rebase] [--no-remove] [--no-squash] [--yolo] [--dry-run]` | Resolves the configured target branch, or origin/HEAD, main, then master without fetching, squashes the topic into one generated-message commit by default, runs `pre-merge` hooks, and is crash-recoverable |
+| `git merge ...` / `git rebase ...` onto the target | `pando merge [--into <branch>] [--no-rebase] [--no-remove] [--no-squash] [--yolo] [--dry-run]` | Resolves the requested or configured target branch, or origin/HEAD, main, then master without fetching, squashes the topic into one generated-message commit by default, runs `pre-merge` hooks, and is crash-recoverable |
 
 `git add`/`git add --patch` are still the right tool for **staging** — only
 the four operations above must go through `pando`, not `git`.
@@ -72,7 +72,7 @@ schemas where published, plus complete stable `error_codes` and `actions`
 catalogs. The schemas restrict
 request and response `schema_version` to the literal `1`, and response `status`
 to `"success"` or `"error"`. Dry-run mutating requests use
-`input.dry_run:true`.
+`input.dry_run:true`. Merge requests may set `input.into` to an existing local target branch; retries must repeat it exactly. Merge `target_source` can include `argument` as well as the existing values; consumers should tolerate additional values.
 `create` requests may include `input.description` to set the repository-local
 Git branch description as part of creation, so do not follow a successful
 request with a separate `git config branch.<name>.description` call.
@@ -100,7 +100,7 @@ for leaf contracts and approval rules.
 | `get <property>` | Print one current-worktree property | [`references/commands/switch.md` (navigation)](references/commands/switch.md) |
 | `remove [--force] [--dry-run] [branches...]` | Remove one or more topic worktrees while retaining their branches, reporting each one's size as it goes | [`references/commands/lifecycle.md`](references/commands/lifecycle.md) |
 | `clean [--dry-run]` | Interactively select branch or detached worktrees to remove, showing the disk each occupies. Human output only | [`references/commands/lifecycle.md`](references/commands/lifecycle.md) |
-| `merge [--no-rebase] [--no-remove] [--no-squash] [--yolo] [--dry-run]` | Integrate the current topic into the configured target branch, squashing it into one commit by default | [`references/commands/lifecycle.md`](references/commands/lifecycle.md) |
+| `merge [--into <branch>] [--no-rebase] [--no-remove] [--no-squash] [--yolo] [--dry-run]` | Integrate the current topic into the requested or configured target branch, squashing it into one commit by default | [`references/commands/lifecycle.md`](references/commands/lifecycle.md) |
 | `commit [-m MSG] [--stage-all] [--dry-run]` | Commit the existing index, optionally staging every change first | [`references/commands/commit.md`](references/commands/commit.md) |
 | `trust [--dry-run] <subcommand>` | Inspect, approve, or revoke hook-phase, commit-generation, squash-message-generation, or PR-generation trust. Subcommands: `status`, `reset`, `commit-status`, `commit-reset`, `commit-approve`, `merge-status`, `merge-reset`, `merge-approve`, `pr-status`, `pr-reset`, `pr-approve` | [`references/commands/trust.md`](references/commands/trust.md) |
 | `install [--dry-run] [--no-guide]` | Install the managed zsh integration, then configure Pando interactively with a connected agent | [`references/commands/install.md`](references/commands/install.md) |

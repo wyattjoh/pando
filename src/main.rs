@@ -95,6 +95,9 @@ enum Commands {
     },
     /// Integrate the current topic into the configured target branch.
     Merge {
+        /// Override the target with an existing local branch.
+        #[arg(long)]
+        into: Option<String>,
         #[arg(long)]
         no_rebase: bool,
         #[arg(long)]
@@ -348,59 +351,45 @@ fn run(cli: Cli) -> Result<()> {
         ),
         Commands::Clean { dry_run } => pando::clean::run(dry_run),
         Commands::Merge {
-            yolo: true,
-            dry_run: false,
-            ..
-        } if json => anyhow::bail!("--yolo only supports human output"),
-        Commands::Merge {
+            into,
             no_rebase,
             no_remove,
             no_squash,
-            yolo: false,
+            yolo,
             dry_run,
-        } if json => machine::merge(request_mode, no_rebase, no_remove, no_squash, dry_run),
-        Commands::Merge {
-            no_rebase,
-            no_remove,
-            no_squash: false,
-            yolo: true,
-            dry_run: false,
-        } => pando::lifecycle::merge_yolo(no_rebase, no_remove),
-        Commands::Merge {
-            no_rebase,
-            no_remove,
-            no_squash: true,
-            yolo: true,
-            dry_run: false,
         } => {
-            commit::run(commit::Invocation {
-                message: None,
-                stage_all: true,
-                dry_run: false,
-                json: false,
-                request_mode: false,
-            })?;
-            pando::lifecycle::merge(no_rebase, no_remove, true)
+            let input = pando::lifecycle::MergeInput {
+                into,
+                no_rebase,
+                no_remove,
+                no_squash,
+                dry_run,
+            };
+            if yolo && json {
+                anyhow::bail!("--yolo only supports human output");
+            }
+            if yolo && dry_run {
+                anyhow::bail!("--yolo cannot be used with --dry-run");
+            }
+            if json {
+                machine::merge(request_mode, input)
+            } else if dry_run {
+                pando::lifecycle::merge_dry_run(&input)
+            } else if yolo && !no_squash {
+                pando::lifecycle::merge_yolo(&input)
+            } else {
+                if yolo {
+                    commit::run(commit::Invocation {
+                        message: None,
+                        stage_all: true,
+                        dry_run: false,
+                        json: false,
+                        request_mode: false,
+                    })?;
+                }
+                pando::lifecycle::merge(&input)
+            }
         }
-        Commands::Merge {
-            no_rebase,
-            no_remove,
-            no_squash,
-            yolo: false,
-            dry_run: false,
-        } => pando::lifecycle::merge(no_rebase, no_remove, no_squash),
-        Commands::Merge {
-            no_rebase,
-            no_remove,
-            no_squash,
-            yolo: false,
-            dry_run: true,
-        } => pando::lifecycle::merge_dry_run(no_rebase, no_remove, no_squash),
-        Commands::Merge {
-            yolo: true,
-            dry_run: true,
-            ..
-        } => anyhow::bail!("--yolo cannot be used with --dry-run"),
         Commands::Trust { command, dry_run } if json => {
             let id = match command {
                 TrustCommand::Status => "trust.status",

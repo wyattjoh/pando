@@ -2684,6 +2684,7 @@
         "repository.invalid",
         "merge.primary_forbidden",
         "merge.target_unavailable",
+        "merge.invalid_target",
         "merge.dirty",
         "merge.not_fast_forwardable",
         "merge.squash_generator_missing",
@@ -2712,6 +2713,13 @@
               "dry_run": {
                 "default": false,
                 "type": "boolean"
+              },
+              "into": {
+                "default": null,
+                "type": [
+                  "string",
+                  "null"
+                ]
               },
               "no_rebase": {
                 "default": false,

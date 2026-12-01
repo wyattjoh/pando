@@ -21,8 +21,8 @@ mod merge_machine;
 
 use crate::{
     Condition, Worktree, WorktreeKind,
-    branch::Snapshot,
-    config::{EffectiveConfig, GenerationSource, HookPhase},
+    branch::{Snapshot, TargetSource},
+    config::{EffectiveConfig, HookPhase},
     git::{
         self, HistoryObservation, LifecycleMutation, LifecycleOutput, Repository,
         RepositoryObservation,
@@ -85,9 +85,13 @@ pub enum MergePhase {
 }
 
 /// Where the merge target branch was selected from.
-#[derive(Clone, Copy, Debug, Eq, JsonSchema, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MergeTargetSource {
+    /// Supplied for this invocation.
+    Argument,
+    /// Selected from the recorded parent branch.
+    Parent,
     /// Pinned by the lifecycle journal of an interrupted merge.
     Journal,
     Local,
@@ -98,17 +102,21 @@ pub enum MergeTargetSource {
 }
 
 impl MergeTargetSource {
-    const fn from_config(source: Option<GenerationSource>) -> Self {
+    const fn from_selection(source: TargetSource) -> Self {
         match source {
-            Some(GenerationSource::Local) => Self::Local,
-            Some(GenerationSource::Shared) => Self::Shared,
-            Some(GenerationSource::Global) => Self::Global,
-            None => Self::Fallback,
+            TargetSource::Argument => Self::Argument,
+            TargetSource::Parent => Self::Parent,
+            TargetSource::Local => Self::Local,
+            TargetSource::Shared => Self::Shared,
+            TargetSource::Global => Self::Global,
+            TargetSource::Fallback => Self::Fallback,
         }
     }
 
     const fn subject(self) -> &'static str {
         match self {
+            Self::Argument => "requested target branch",
+            Self::Parent => "parent target branch",
             Self::Journal => "journaled target branch",
             Self::Local | Self::Shared | Self::Global => "configured target branch",
             Self::Fallback => "resolved target branch",
@@ -117,6 +125,8 @@ impl MergeTargetSource {
 
     const fn origin(self) -> &'static str {
         match self {
+            Self::Argument => "from --into",
+            Self::Parent => "from the recorded parent",
             Self::Journal => "pinned when this merge started",
             Self::Local => "from .pando.local.yaml",
             Self::Shared => "from .pando.yaml",
@@ -186,6 +196,8 @@ impl MergePolicy {
 #[serde(deny_unknown_fields)]
 #[allow(clippy::struct_excessive_bools)] // Each flag is an independent policy opt-out.
 pub struct MergeInput {
+    #[serde(default)]
+    pub into: Option<String>,
     #[serde(default)]
     pub no_rebase: bool,
     #[serde(default)]
@@ -292,6 +304,7 @@ pub const MERGE_ERRORS: &[&str] = &[
     "repository.invalid",
     "merge.primary_forbidden",
     "merge.target_unavailable",
+    "merge.invalid_target",
     "merge.dirty",
     "merge.not_fast_forwardable",
     "merge.squash_generator_missing",
@@ -343,6 +356,7 @@ pub enum PreflightFailureKind {
     StalePlan,
     LeaseBusy,
     TargetUnavailable,
+    InvalidTarget,
     Blocked,
 }
 #[derive(Debug)]
@@ -386,6 +400,7 @@ pub fn merge_preflight_outcome(error: &PreflightFailure) -> MergeOutcome {
         PreflightFailureKind::StalePlan => "merge.stale_plan",
         PreflightFailureKind::LeaseBusy => "merge.busy",
         PreflightFailureKind::TargetUnavailable => "merge.target_unavailable",
+        PreflightFailureKind::InvalidTarget => "merge.invalid_target",
         _ => "merge.blocked",
     };
     MergeOutcome {
@@ -743,7 +758,7 @@ fn run_prepared_merge(
     changes: journaled_merge::ChangePolicy,
     observations: &mut journaled_merge::Observations,
 ) -> MergeOutcome {
-    let execution = execute_merge(plan, changes, observations);
+    let execution = execute_merge(plan, input, changes, observations);
     let diagnostics = merge_diagnostics(execution.diagnostics);
     if let Some((kind, reported)) = execution.failure {
         let failure = classify_execution_failure(execution.context.phase, kind, reported);
@@ -844,10 +859,11 @@ fn merge_trust_recovery(
 /// Returns an error for an invalid or blocked lifecycle state.
 #[allow(clippy::too_many_lines)]
 fn plan_merge(
-    policy: MergePolicy,
+    input: &MergeInput,
     changes: journaled_merge::ChangePolicy,
     acquire_lease: bool,
 ) -> PreflightResult<MergePlan> {
+    let policy = input.policy();
     let cwd = env::current_dir().context("failed to read the current directory")?;
     let repository = RepositoryObservation::new(&cwd).repository()?;
     let primary = repository
@@ -878,6 +894,7 @@ fn plan_merge(
         if state.no_rebase != policy.no_rebase
             || state.no_remove != policy.no_remove
             || state.no_squash != policy.no_squash
+            || state.into != input.into
             || state.yolo_stage_all != matches!(changes, journaled_merge::ChangePolicy::IncludeAll)
         {
             return Err(preflight(
@@ -910,19 +927,38 @@ fn plan_merge(
         |s| Ok(s.source_branch.clone()),
     )?;
     let snapshot = Snapshot::observe(&repository)?;
-    let merge_target = snapshot.merge_target(
-        journal
-            .as_ref()
-            .map(|state| state.target_branch.as_str())
-            .or(config.target_branch.as_deref()),
-    )?;
+    let selected = journal
+        .as_ref()
+        .map(|state| state.target_branch.as_str())
+        .or(input.into.as_deref());
+    let merge_target = snapshot
+        .merge_target(
+            selected,
+            None,
+            config.target_branch.as_deref(),
+            config.target_branch_source,
+        )
+        .map_err(|error| {
+            preflight(
+                PreflightFailureKind::InvalidTarget,
+                format!("{error:#}; create the target branch locally with git branch <branch>"),
+            )
+        })?;
     let target = merge_target.branch;
     snapshot.validate(&target)?;
     let target_source = if journal.is_some() {
         MergeTargetSource::Journal
     } else {
-        MergeTargetSource::from_config(config.target_branch_source)
+        MergeTargetSource::from_selection(merge_target.source)
     };
+    if target == source && input.into.is_some() {
+        return Err(preflight(
+            PreflightFailureKind::InvalidTarget,
+            format!(
+                "target {target:?} is the source branch; choose or create a different local branch with git branch <branch>"
+            ),
+        ));
+    }
     if in_place && journal.is_none() && primary_branch(&repository)? == target {
         return Err(preflight(
             PreflightFailureKind::NothingToMerge,
@@ -1246,6 +1282,10 @@ struct MergeJournal {
     topic_identity: PathBuf,
     source_branch: String,
     target_branch: String,
+    into: Option<String>,
+    target_source: Option<MergeTargetSource>,
+    rebase_upstream: Option<String>,
+    pre_rebase_source_tip: Option<String>,
     no_rebase: bool,
     no_remove: bool,
     no_squash: bool,
@@ -1304,6 +1344,41 @@ struct MergeJournalV2 {
     cleanup_pending: bool,
     validated_source: Option<String>,
     validated_target: Option<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[allow(clippy::struct_excessive_bools)]
+struct MergeJournalV3 {
+    version: u8,
+    topic_path: EncodedPath,
+    topic_identity: EncodedPath,
+    source_branch: String,
+    target_branch: String,
+    #[serde(deserialize_with = "required_option")]
+    into: Option<String>,
+    #[serde(deserialize_with = "required_option")]
+    target_source: Option<MergeTargetSource>,
+    #[serde(deserialize_with = "required_option")]
+    rebase_upstream: Option<String>,
+    #[serde(deserialize_with = "required_option")]
+    pre_rebase_source_tip: Option<String>,
+    no_rebase: bool,
+    no_remove: bool,
+    no_squash: bool,
+    yolo_stage_all: bool,
+    squashed: SquashStateV2,
+    cleanup_pending: bool,
+    validated_source: Option<String>,
+    validated_target: Option<String>,
+}
+
+fn required_option<'de, D, T>(deserializer: D) -> std::result::Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Option::deserialize(deserializer)
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -2267,15 +2342,9 @@ fn render_removal_plan(plan: &RemovalPlan) -> Result<()> {
 ///
 /// # Errors
 /// Returns an error when merge preflight fails or output cannot be rendered.
-pub fn merge_dry_run(no_rebase: bool, no_remove: bool, no_squash: bool) -> Result<()> {
-    let input = MergeInput {
-        no_rebase,
-        no_remove,
-        no_squash,
-        dry_run: true,
-    };
+pub fn merge_dry_run(input: &MergeInput) -> Result<()> {
     let journaled_merge::Preparation::Complete(outcome) =
-        journaled_merge::prepare(journaled_merge::MergeRequest::ordinary(&input))
+        journaled_merge::prepare(journaled_merge::MergeRequest::ordinary(input))
     else {
         unreachable!("dry-run preparation never grants mutation authority")
     };
@@ -2293,6 +2362,14 @@ pub fn merge_dry_run(no_rebase: bool, no_remove: bool, no_squash: bool) -> Resul
             unreachable!("a successful dry run has planned lifecycle context")
         }
     };
+    if context.target_source == MergeTargetSource::Argument {
+        ui::info(format!(
+            "{} {:?} ({})",
+            context.target_source.subject(),
+            context.target_branch,
+            context.target_source.origin()
+        ))?;
+    }
     if context.squashes {
         ui::info(if context.squash_commits == 0 {
             format!(
@@ -2929,6 +3006,7 @@ fn execution_failure(
 #[allow(clippy::too_many_lines)]
 fn execute_merge(
     plan: &MergePlan,
+    input: &MergeInput,
     changes: journaled_merge::ChangePolicy,
     observations: &mut journaled_merge::Observations,
 ) -> MergeExecutionOutcome {
@@ -3004,6 +3082,10 @@ fn execute_merge(
             topic_identity: identity,
             source_branch: plan.context.source_branch.clone(),
             target_branch: plan.context.target_branch.clone(),
+            into: input.into.clone(),
+            target_source: Some(plan.context.target_source),
+            rebase_upstream: None,
+            pre_rebase_source_tip: Some(plan.context.source_commit.clone()),
             no_rebase: plan.context.policy.no_rebase,
             no_remove: plan.context.policy.no_remove,
             no_squash: plan.context.policy.no_squash,
@@ -3334,14 +3416,8 @@ fn execute_merge_cleanup(
 /// # Errors
 ///
 /// Returns an error when merge preconditions, hooks, Git execution, or cleanup fails.
-pub fn merge(no_rebase: bool, no_remove: bool, no_squash: bool) -> Result<()> {
-    let input = MergeInput {
-        no_rebase,
-        no_remove,
-        no_squash,
-        dry_run: false,
-    };
-    run_human_merge(journaled_merge::MergeRequest::ordinary(&input))
+pub fn merge(input: &MergeInput) -> Result<()> {
+    run_human_merge(journaled_merge::MergeRequest::ordinary(input))
 }
 
 fn run_human_merge(request: journaled_merge::MergeRequest) -> Result<()> {
@@ -3349,6 +3425,9 @@ fn run_human_merge(request: journaled_merge::MergeRequest) -> Result<()> {
     loop {
         match preparation {
             journaled_merge::Preparation::Ready(prepared) => {
+                if let Some(description) = prepared.target_description() {
+                    let _ = ui::info(description);
+                }
                 let mut observations = journaled_merge::Observations::human();
                 let outcome = prepared.run(&mut observations);
                 drop(observations.finish());
@@ -3414,13 +3493,8 @@ fn finish_human_merge(outcome: &MergeOutcome) -> Result<()> {
 /// # Errors
 ///
 /// Returns an error when merge preconditions, hooks, Git execution, or cleanup fails.
-pub fn merge_yolo(no_rebase: bool, no_remove: bool) -> Result<()> {
-    run_human_merge(journaled_merge::MergeRequest::include_all(&MergeInput {
-        no_rebase,
-        no_remove,
-        no_squash: false,
-        dry_run: false,
-    }))
+pub fn merge_yolo(input: &MergeInput) -> Result<()> {
+    run_human_merge(journaled_merge::MergeRequest::include_all(input))
 }
 
 fn styled_merge_summary(source: &str, target: &str, squashed: bool, epilogue: &str) -> String {
@@ -3852,7 +3926,10 @@ fn target_unavailable(
                 || "the primary worktree is detached".to_owned(),
                 |branch| format!("the primary worktree is on {branch:?}"),
             );
-            let configure = if matches!(source, MergeTargetSource::Journal) {
+            let configure = if matches!(
+                source,
+                MergeTargetSource::Journal | MergeTargetSource::Argument
+            ) {
                 ""
             } else {
                 ", or set worktrees.target-branch in .pando.local.yaml, .pando.yaml, or the global config"
@@ -3985,6 +4062,10 @@ fn decode_journal(bytes: &[u8]) -> Result<MergeJournal> {
                 topic_identity: dto.topic_identity,
                 source_branch: dto.source_branch,
                 target_branch: dto.target_branch,
+                into: None,
+                target_source: None,
+                rebase_upstream: None,
+                pre_rebase_source_tip: None,
                 no_rebase: dto.no_rebase,
                 no_remove: dto.no_remove,
                 no_squash: dto.no_squash,
@@ -4009,6 +4090,35 @@ fn decode_journal(bytes: &[u8]) -> Result<MergeJournal> {
                 topic_identity: decode_path(dto.topic_identity)?,
                 source_branch: dto.source_branch,
                 target_branch: dto.target_branch,
+                into: None,
+                target_source: None,
+                rebase_upstream: None,
+                pre_rebase_source_tip: None,
+                no_rebase: dto.no_rebase,
+                no_remove: dto.no_remove,
+                no_squash: dto.no_squash,
+                yolo_stage_all: dto.yolo_stage_all,
+                squash: dto.squashed,
+                cleanup_pending: dto.cleanup_pending,
+                validated_source: dto.validated_source,
+                validated_target: dto.validated_target,
+            })
+        }
+        3 => {
+            let dto: MergeJournalV3 = serde_json::from_slice(bytes)?;
+            if let SquashStateV2::Prepared { checkpoint } = &dto.squashed {
+                decode_bytes(&checkpoint.message_bytes)?;
+                decode_path(checkpoint.topic_worktree.clone())?;
+            }
+            Ok(MergeJournal {
+                topic_path: decode_path(dto.topic_path)?,
+                topic_identity: decode_path(dto.topic_identity)?,
+                source_branch: dto.source_branch,
+                target_branch: dto.target_branch,
+                into: dto.into,
+                target_source: dto.target_source,
+                rebase_upstream: dto.rebase_upstream,
+                pre_rebase_source_tip: dto.pre_rebase_source_tip,
                 no_rebase: dto.no_rebase,
                 no_remove: dto.no_remove,
                 no_squash: dto.no_squash,
@@ -4131,7 +4241,26 @@ fn read_journal(common_dir: &Path, identity: &Path) -> Result<Option<MergeJourna
 }
 fn write_journal(common_dir: &Path, state: &MergeJournal) -> Result<()> {
     let path = journal_path(common_dir, &state.topic_identity);
-    let dto = journal_v2(state)?;
+    let v2 = journal_v2(state)?;
+    let dto = MergeJournalV3 {
+        version: 3,
+        topic_path: v2.topic_path,
+        topic_identity: v2.topic_identity,
+        source_branch: v2.source_branch,
+        target_branch: v2.target_branch,
+        into: state.into.clone(),
+        target_source: state.target_source,
+        rebase_upstream: state.rebase_upstream.clone(),
+        pre_rebase_source_tip: state.pre_rebase_source_tip.clone(),
+        no_rebase: v2.no_rebase,
+        no_remove: v2.no_remove,
+        no_squash: v2.no_squash,
+        yolo_stage_all: v2.yolo_stage_all,
+        squashed: v2.squashed,
+        cleanup_pending: v2.cleanup_pending,
+        validated_source: v2.validated_source,
+        validated_target: v2.validated_target,
+    };
     trust::write_atomic(&path, &serde_json::to_vec_pretty(&dto)?)
         .with_context(|| format!("failed to write lifecycle journal {}", path.display()))
 }
@@ -4302,6 +4431,35 @@ mod journal_tests {
     }
 
     #[test]
+    fn version_three_round_trips_pinned_target_and_future_fields() {
+        let mut state = decode_journal(V2.as_bytes()).unwrap();
+        assert!(state.into.is_none());
+        assert!(state.target_source.is_none());
+        assert!(state.rebase_upstream.is_none());
+        assert!(state.pre_rebase_source_tip.is_none());
+        state.into = Some("integration".into());
+        state.target_source = Some(MergeTargetSource::Argument);
+        state.rebase_upstream = Some("parent-tip".into());
+        state.pre_rebase_source_tip = Some("topic-tip".into());
+        let directory = tempfile::tempdir().unwrap();
+        write_journal(directory.path(), &state).unwrap();
+        let bytes = fs::read(journal_path(directory.path(), &state.topic_identity)).unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(value["version"], 3);
+        let decoded = decode_journal(&bytes).unwrap();
+        assert_eq!(decoded.into.as_deref(), Some("integration"));
+        assert_eq!(decoded.target_source, Some(MergeTargetSource::Argument));
+        assert_eq!(decoded.rebase_upstream.as_deref(), Some("parent-tip"));
+        assert_eq!(decoded.pre_rebase_source_tip.as_deref(), Some("topic-tip"));
+        let mut missing = value.clone();
+        missing.as_object_mut().unwrap().remove("into");
+        assert!(decode_journal(&serde_json::to_vec(&missing).unwrap()).is_err());
+        let mut unknown = value;
+        unknown["unexpected"] = serde_json::json!(true);
+        assert!(decode_journal(&serde_json::to_vec(&unknown).unwrap()).is_err());
+    }
+
+    #[test]
     fn new_write_has_exact_v2_fixture() {
         let state = decode_journal(V1.as_bytes()).unwrap();
         assert_eq!(
@@ -4468,7 +4626,7 @@ mod journal_tests {
             serde_json::from_slice::<JournalVersion>(&fs::read(path).unwrap())
                 .unwrap()
                 .version,
-            2
+            3
         );
     }
 
@@ -4506,8 +4664,8 @@ mod journal_tests {
         );
 
         write_journal(directory.path(), &state).unwrap();
-        let written: MergeJournalV2 = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
-        assert_eq!(written.version, 2);
+        let written: MergeJournalV3 = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+        assert_eq!(written.version, 3);
         assert_eq!(
             written.squashed,
             SquashStateV2::Completed {

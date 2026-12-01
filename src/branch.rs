@@ -6,6 +6,7 @@ use anyhow::{Context, Result, bail};
 
 use crate::{
     BaseMode, Worktree,
+    config::GenerationSource,
     git::{self, BaseRef, NewBranchBase, PushPlan, Repository},
     worktree_for_branch,
 };
@@ -123,8 +124,29 @@ impl<'repository> Snapshot<'repository> {
     }
 
     /// Resolves a merge target and pins source and target identities to this epoch.
-    pub(crate) fn merge_target(&self, configured: Option<&str>) -> Result<MergeTarget> {
-        let branch = self.target(configured)?;
+    pub(crate) fn merge_target(
+        &self,
+        requested: Option<&str>,
+        parent: Option<&str>,
+        configured: Option<&str>,
+        config_source: Option<GenerationSource>,
+    ) -> Result<MergeTarget> {
+        let (selection, source) = if let Some(branch) = requested {
+            (Some(branch), TargetSource::Argument)
+        } else if let Some(branch) = parent {
+            (Some(branch), TargetSource::Parent)
+        } else {
+            (
+                configured,
+                match config_source {
+                    Some(GenerationSource::Local) => TargetSource::Local,
+                    Some(GenerationSource::Shared) => TargetSource::Shared,
+                    Some(GenerationSource::Global) => TargetSource::Global,
+                    None => TargetSource::Fallback,
+                },
+            )
+        };
+        let branch = self.target(selection)?;
         let target_commit = self
             .local_commits
             .get(&branch)
@@ -132,6 +154,7 @@ impl<'repository> Snapshot<'repository> {
             .with_context(|| format!("target branch {branch:?} does not exist locally"))?;
         Ok(MergeTarget {
             branch,
+            source,
             source_commit: self.head_commit.clone(),
             target_commit,
         })
@@ -256,10 +279,22 @@ impl<'repository> Snapshot<'repository> {
     }
 }
 
+/// Origin of a target selected from a snapshot.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum TargetSource {
+    Argument,
+    Parent,
+    Local,
+    Shared,
+    Global,
+    Fallback,
+}
+
 /// A semantic merge target with identities pinned to one snapshot epoch.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct MergeTarget {
     pub(crate) branch: String,
+    pub(crate) source: TargetSource,
     pub(crate) source_commit: String,
     pub(crate) target_commit: String,
 }
@@ -316,8 +351,11 @@ mod tests {
 
     use tempfile::TempDir;
 
-    use super::{BaseResolution, Classification, PushResolution, Snapshot};
-    use crate::{BaseMode, Condition, Worktree, WorktreeKind, git::RepositoryObservation};
+    use super::{BaseResolution, Classification, PushResolution, Snapshot, TargetSource};
+    use crate::{
+        BaseMode, Condition, Worktree, WorktreeKind, config::GenerationSource,
+        git::RepositoryObservation,
+    };
 
     fn run(cwd: &Path, args: &[&str]) {
         let status = Command::new("git")
@@ -402,6 +440,51 @@ mod tests {
 
         run(directory.path(), &["branch", "observed-later"]);
         assert_eq!(snapshot.classify("observed-later"), Classification::New);
+    }
+
+    #[test]
+    fn target_selection_orders_argument_parent_configuration_and_fallback() {
+        let directory = repository();
+        for branch in ["explicit", "parent", "configured"] {
+            run(directory.path(), &["branch", branch]);
+        }
+        let repository = RepositoryObservation::new(directory.path())
+            .repository()
+            .unwrap();
+        let snapshot = Snapshot::observe(&repository).unwrap();
+        for (argument, parent, config, config_source, expected, source) in [
+            (
+                Some("explicit"),
+                Some("parent"),
+                Some("configured"),
+                Some(GenerationSource::Local),
+                "explicit",
+                TargetSource::Argument,
+            ),
+            (
+                None,
+                Some("parent"),
+                Some("configured"),
+                Some(GenerationSource::Shared),
+                "parent",
+                TargetSource::Parent,
+            ),
+            (
+                None,
+                None,
+                Some("configured"),
+                Some(GenerationSource::Global),
+                "configured",
+                TargetSource::Global,
+            ),
+            (None, None, None, None, "main", TargetSource::Fallback),
+        ] {
+            let target = snapshot
+                .merge_target(argument, parent, config, config_source)
+                .unwrap();
+            assert_eq!(target.branch, expected);
+            assert_eq!(target.source, source);
+        }
     }
 
     #[test]
