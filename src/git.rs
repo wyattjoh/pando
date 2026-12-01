@@ -1,7 +1,7 @@
 use std::{
     collections::{BTreeSet, HashMap},
     ffi::{OsStr, OsString},
-    fs,
+    fs::{self, OpenOptions},
     io::{self, IsTerminal, Read, Write},
     os::unix::ffi::{OsStrExt, OsStringExt},
     path::{Path, PathBuf},
@@ -16,6 +16,7 @@ use std::{
 
 use anyhow::{Context, Result, anyhow, bail};
 use chrono::{DateTime, FixedOffset};
+use fs2::FileExt;
 use sha2::{Digest, Sha256};
 
 use crate::{Condition, Worktree, WorktreeKind, debug, hash};
@@ -336,14 +337,15 @@ impl<'cwd> WorktreeMutation<'cwd> {
         }
     }
 
-    /// Records the pinned start of a branch before publishing its parent name.
-    pub(crate) fn record_parent(self, branch: &str, parent: &str, tip: &str) -> Result<()> {
-        self.reparent(branch, parent, Some(tip))
-    }
-
-    /// Rewrites the parent while preserving the existing tip unless refined.
+    /// Writes the parent while preserving the existing tip unless supplied.
     /// Publish the name last so an interrupted rewrite remains retryable.
-    pub(crate) fn reparent(self, branch: &str, parent: &str, tip: Option<&str>) -> Result<()> {
+    pub(crate) fn record_parent(
+        self,
+        _lease: &LineageLease,
+        branch: &str,
+        parent: &str,
+        tip: Option<&str>,
+    ) -> Result<()> {
         let [tip_key, parent_key] = branch_parent_config_keys(branch);
         if let Some(tip) = tip {
             self.set_parent_config(&tip_key, tip)?;
@@ -376,6 +378,35 @@ impl<'cwd> WorktreeMutation<'cwd> {
             stdout: output.stdout,
             stderr: output.stderr,
         })
+    }
+}
+
+/// Repository-wide authority to validate and change Pando's recorded lineage.
+/// Native Git does not honor this advisory lock. Closing the file releases it.
+#[derive(Debug)]
+pub(crate) struct LineageLease {
+    _file: fs::File,
+}
+
+impl LineageLease {
+    pub(crate) fn try_acquire(repository: &Repository) -> Result<Option<Self>> {
+        let directory = repository.common_dir.join("pando-state");
+        fs::create_dir_all(&directory)
+            .with_context(|| format!("failed to create state directory {}", directory.display()))?;
+        let path = directory.join("lineage.lock");
+        let file = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(&path)
+            .with_context(|| format!("failed to open lineage lease {}", path.display()))?;
+        match FileExt::try_lock_exclusive(&file) {
+            Ok(()) => Ok(Some(Self { _file: file })),
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => Ok(None),
+            Err(error) => Err(error)
+                .with_context(|| format!("failed to acquire lineage lease {}", path.display())),
+        }
     }
 }
 

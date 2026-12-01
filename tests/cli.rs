@@ -2171,6 +2171,224 @@ fn git_with_parent_write_fault(
     )
 }
 
+fn bounded_json_request(
+    repo: &Repository,
+    worktree: &Path,
+    leaf: &str,
+    input: &serde_json::Value,
+    env: &[(&str, &Path)],
+) -> std::process::Output {
+    let mut command = assert_cmd::Command::from_std(Command::cargo_bin("pando").unwrap());
+    command
+        .args([leaf, "--input-output", "json"])
+        .current_dir(worktree)
+        .env("HOME", repo.temp.path())
+        .env("XDG_CONFIG_HOME", repo.temp.path())
+        .envs(env.iter().copied())
+        .write_stdin(serde_json::json!({"schema_version": 1, "input": input}).to_string())
+        .timeout(Duration::from_secs(20))
+        .output()
+        .unwrap()
+}
+
+fn wait_for_git_pause(ready: &Path) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(8);
+    while !ready.exists() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "Git never signaled {}",
+            ready.display()
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn git_pause_script(ready: &Path, release: &Path) -> String {
+    format!(
+        r#": > {ready}
+        n=0
+        while [ ! -f {release} ]; do
+            n=$((n + 1))
+            [ "$n" -lt 400 ] || exit 97
+            sleep 0.025
+        done"#,
+        ready = shell_quote(ready),
+        release = shell_quote(release),
+    )
+}
+
+fn git_pauses_before_parent_write(
+    branch: &str,
+    ready: &Path,
+    release: &Path,
+) -> (TempDir, String, PathBuf) {
+    git_with_injection(
+        "config",
+        "--local",
+        &format!(
+            r#"if [ "$3" = '--replace-all' ] && [ "$4" = {} ]; then
+                {}
+            fi"#,
+            shell_quote(Path::new(&format!("branch.{branch}.pando-parent"))),
+            git_pause_script(ready, release),
+        ),
+    )
+}
+
+#[test]
+fn concurrent_cross_topic_merges_do_not_land_into_a_new_recorded_descendant() {
+    let repo = Repository::new();
+    let root = repo.temp.path().join("topics");
+    let xdg = config_home_with_root(&root);
+    for (branch, parent) in [("a", "main"), ("b", "a"), ("c", "main"), ("d", "c")] {
+        let created = create_command(&repo, &xdg, &["create", branch, "--from", parent]);
+        assert!(created.status.success(), "{created:?}");
+    }
+    let [a, b, c, d] = ["a", "b", "c", "d"].map(|name| root.join(name));
+    let base = git_output(&b, ["rev-parse", "HEAD"]);
+    commit_merge_file(&a, "a.txt", "a\n", "A change");
+    commit_merge_file(&c, "c.txt", "c\n", "C change");
+    let landed = git_output(&a, ["rev-parse", "HEAD"]);
+
+    // Pause A after its cleanup snapshot, before the actual Git config write.
+    // An unlocked C can finish based on the old graph; resuming A then leaves
+    // b -> d -> b. The shim itself does not mutate Git state.
+    let ready = repo.temp.path().join("a-ready");
+    let release = repo.temp.path().join("a-release");
+    let (_bin, path, real_git) = git_pauses_before_parent_write("b", &ready, &release);
+    let input_a = serde_json::json!({"into": "d", "no_squash": true, "no_remove": true});
+    let input_c = serde_json::json!({"into": "b", "no_squash": true, "no_remove": true});
+    let (first, second) = thread::scope(|scope| {
+        let first = scope.spawn(|| {
+            bounded_json_request(
+                &repo,
+                &a,
+                "merge",
+                &input_a,
+                &[("PATH", Path::new(&path)), ("REAL_GIT", &real_git)],
+            )
+        });
+        wait_for_git_pause(&ready);
+        let second = bounded_json_request(&repo, &c, "merge", &input_c, &[]);
+        fs::write(&release, "release\n").unwrap();
+        (first.join().unwrap(), second)
+    });
+    assert!(first.status.success(), "{first:?}");
+    assert!(d.exists());
+    assert_eq!(git_output(&d, ["rev-parse", "HEAD"]), landed);
+    let first = assert_json_pure(&first);
+    let second_status = second.status.code();
+    let second = assert_json_pure(&second);
+    assert_eq!(second_status, Some(1), "A: {first}; C: {second}");
+    assert_eq!(second["error"]["code"], "merge.busy", "{second}");
+    assert_eq!(second["context"]["phase"], "integration");
+    assert_eq!(second["context"]["journaled"], true);
+    assert_eq!(second["context"]["cleanup_pending"], false);
+    assert_eq!(merge_effect(&second, "pre_merge_hooks")["completed"], true);
+    assert_eq!(merge_effect(&first, "reparent_children")["completed"], true);
+    for action in [
+        "fast_forward_merge",
+        "reparent_children",
+        "remove_worktree",
+        "journal_cleanup",
+    ] {
+        assert_eq!(merge_effect(&second, action)["attempted"], false);
+    }
+    assert_eq!(git_output(&b, ["rev-parse", "HEAD"]), base);
+    assert_branch_parent(&repo, "b", "d", &base);
+    assert_branch_parent(&repo, "d", "c", &base);
+    assert!(c.exists());
+    let journal = merge_journal_path(&repo);
+    let saved = fs::read(&journal).unwrap();
+    let recovery = &second["next_steps"][0];
+    assert_eq!(recovery["action"], "merge.retry");
+    let retry_input = &recovery["invocation"]["stdin"]["input"];
+    assert_eq!(retry_input["into"], "b");
+    assert_eq!(retry_input["no_squash"], true);
+    assert_eq!(retry_input["no_remove"], true);
+    let retry = bounded_json_request(&repo, &c, "merge", retry_input, &[]);
+    assert_eq!(retry.status.code(), Some(1), "{retry:?}");
+    assert_eq!(
+        assert_json_pure(&retry)["error"]["code"],
+        "merge.target_descendant"
+    );
+    assert_eq!(fs::read(journal).unwrap(), saved);
+    assert_eq!(git_output(&b, ["rev-parse", "HEAD"]), base);
+}
+
+#[test]
+fn create_does_not_publish_a_cycle_when_a_merge_reparents_its_start_branch() {
+    let repo = Repository::new();
+    let root = repo.temp.path().join("topics");
+    let xdg = config_home_with_root(&root);
+    let base = git_output(&repo.main, ["rev-parse", "HEAD"]);
+    let created = create_command(&repo, &xdg, &["create", "b", "--from", "feature"]);
+    assert!(created.status.success(), "{created:?}");
+    commit_feature_change(&repo);
+    let tip = git_output(&repo.linked, ["rev-parse", "HEAD"]);
+
+    // The new branch is already a legal target, but its parent record isn't
+    // published yet. Landing feature into it makes b one of its children.
+    let ready = repo.temp.path().join("create-ready");
+    let release = repo.temp.path().join("create-release");
+    let (_bin, path, real_git) = git_with_injection(
+        "worktree",
+        "add",
+        &format!(
+            "\"$REAL_GIT\" \"$@\" || exit $?\n{}\nexit 0",
+            git_pause_script(&ready, &release),
+        ),
+    );
+    let (create, merge) = thread::scope(|scope| {
+        let create = scope.spawn(|| {
+            bounded_json_request(
+                &repo,
+                &repo.main,
+                "create",
+                &serde_json::json!({"branch": "new-topic", "from": "b"}),
+                &[
+                    ("PATH", Path::new(&path)),
+                    ("REAL_GIT", &real_git),
+                    ("XDG_CONFIG_HOME", xdg.path()),
+                ],
+            )
+        });
+        wait_for_git_pause(&ready);
+        let merge = bounded_json_request(
+            &repo,
+            &repo.linked,
+            "merge",
+            &serde_json::json!({"into": "new-topic", "no_squash": true, "no_remove": true}),
+            &[],
+        );
+        fs::write(&release, "release\n").unwrap();
+        (create.join().unwrap(), merge)
+    });
+    assert!(merge.status.success(), "{merge:?}");
+    assert_eq!(
+        merge_effect(&assert_json_pure(&merge), "reparent_children")["completed"],
+        true
+    );
+    assert_eq!(create.status.code(), Some(1), "{create:?}");
+    let failed = assert_json_pure(&create);
+    assert_eq!(failed["error"]["code"], "create.parent_record_failed");
+    assert!(
+        failed["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("cycle")
+    );
+    assert_eq!(failed["next_steps"], serde_json::json!([]));
+    assert_eq!(merge_effect(&failed, "create_worktree")["completed"], true);
+    assert_eq!(merge_effect(&failed, "record_parent")["completed"], false);
+    assert_branch_parent(&repo, "b", "new-topic", &base);
+    assert_no_branch_parent(&repo.main, "new-topic");
+    assert_eq!(
+        git_output(&root.join("new-topic"), ["rev-parse", "HEAD"]),
+        tip
+    );
+}
+
 #[test]
 fn reparent_retries_a_partial_config_write_without_rewriting_completed_children() {
     let repo = Repository::new();
@@ -2270,6 +2488,114 @@ fn reparent_retries_a_partial_config_write_without_rewriting_completed_children(
         )
     );
     assert!(!repo.linked.exists());
+    assert!(!journal.exists());
+}
+
+#[test]
+fn lineage_contention_after_landing_preserves_exact_cleanup_retry() {
+    let repo = Repository::new();
+    let base = git_output(&repo.main, ["rev-parse", "HEAD"]);
+    commit_feature_change(&repo);
+    git(&repo.main, ["branch", "feature-child", &base]);
+    set_branch_parent(&repo, "feature-child", "feature", &base);
+    let side = repo.add_worktree("side worktree", "side");
+    let target = repo.add_worktree("target worktree", "target");
+    commit_merge_file(&side, "side.txt", "side\n", "side change");
+    let tip = git_output(&side, ["rev-parse", "HEAD"]);
+    git(&repo.main, ["branch", "side-child", &tip]);
+    set_branch_parent(&repo, "side-child", "side", &base);
+
+    // Leave a completed landing whose child still needs its parent rewritten.
+    let input = serde_json::json!({"into": "target", "no_rebase": true, "no_squash": true});
+    let (_bin, path, real_git) = git_with_injection(
+        "config",
+        "--local",
+        r#"if [ "$3" = '--replace-all' ] && [ "$4" = 'branch.side-child.pando-parent-tip' ]; then exit 91; fi"#,
+    );
+    let failed = bounded_json_request(
+        &repo,
+        &side,
+        "merge",
+        &input,
+        &[("PATH", Path::new(&path)), ("REAL_GIT", &real_git)],
+    );
+    assert_eq!(failed.status.code(), Some(1), "{failed:?}");
+    assert_eq!(
+        assert_json_pure(&failed)["error"]["code"],
+        "merge.cleanup_failed"
+    );
+    assert_eq!(git_output(&target, ["rev-parse", "HEAD"]), tip);
+    let journal = merge_journal_path(&repo);
+    let saved = fs::read(&journal).unwrap();
+
+    let ready = repo.temp.path().join("reparent-ready");
+    let release = repo.temp.path().join("reparent-release");
+    let (_bin, path, real_git) = git_pauses_before_parent_write("feature-child", &ready, &release);
+    let (first, blocked) = thread::scope(|scope| {
+        let first = scope.spawn(|| {
+            bounded_json_request(
+                &repo,
+                &repo.linked,
+                "merge",
+                &serde_json::json!({"no_remove": true, "no_squash": true}),
+                &[("PATH", Path::new(&path)), ("REAL_GIT", &real_git)],
+            )
+        });
+        wait_for_git_pause(&ready);
+        let blocked = bounded_json_request(&repo, &side, "merge", &input, &[]);
+        fs::write(&release, "release\n").unwrap();
+        (first.join().unwrap(), blocked)
+    });
+    assert!(first.status.success(), "{first:?}");
+    assert_json_pure(&first);
+    assert_eq!(blocked.status.code(), Some(1), "{blocked:?}");
+    let blocked = assert_json_pure(&blocked);
+    assert_eq!(blocked["error"]["code"], "merge.cleanup_failed");
+    assert!(
+        blocked["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("another Pando operation")
+    );
+    assert_eq!(blocked["context"]["phase"], "cleanup");
+    assert_eq!(blocked["context"]["cleanup_pending"], true);
+    assert_eq!(
+        merge_effect(&blocked, "fast_forward_merge")["completed"],
+        true
+    );
+    for action in [
+        "pre_merge_hooks",
+        "fast_forward_merge",
+        "reparent_children",
+        "pre_remove_hooks",
+        "remove_worktree",
+        "journal_cleanup",
+    ] {
+        assert_eq!(merge_effect(&blocked, action)["attempted"], false);
+    }
+    assert!(side.exists());
+    assert_eq!(fs::read(&journal).unwrap(), saved);
+    assert_branch_parent(&repo, "side-child", "side", &base);
+
+    let next = &blocked["next_steps"][0];
+    assert_eq!(next["action"], "merge.retry");
+    let retry_input = &next["invocation"]["stdin"]["input"];
+    assert_eq!(retry_input["into"], "target");
+    assert_eq!(retry_input["no_rebase"], true);
+    assert_eq!(retry_input["no_squash"], true);
+    let retry = bounded_json_request(&repo, &side, "merge", retry_input, &[]);
+    assert!(retry.status.success(), "{retry:?}");
+    let retry = assert_json_pure(&retry);
+    assert_eq!(retry["result"]["outcome"], "removed");
+    assert_eq!(
+        merge_effect(&retry, "fast_forward_merge")["attempted"],
+        false
+    );
+    assert_eq!(merge_effect(&retry, "pre_merge_hooks")["attempted"], false);
+    assert_eq!(merge_effect(&retry, "reparent_children")["completed"], true);
+    assert_eq!(git_output(&target, ["rev-parse", "HEAD"]), tip);
+    assert_branch_parent(&repo, "side-child", "target", &tip);
+    assert!(!side.exists());
     assert!(!journal.exists());
 }
 

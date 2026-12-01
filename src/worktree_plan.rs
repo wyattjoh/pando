@@ -23,7 +23,9 @@ use crate::{
     },
     config::{EffectiveConfig, HookPhase},
     debug,
-    git::{self, HistoryObservation, Repository, RepositoryObservation},
+    git::{
+        self, HistoryObservation, LineageLease, Repository, RepositoryObservation, WorktreeMutation,
+    },
     hook::{self, CapturedStep, HookOutcome},
     hook_approval, include, setup, ui,
 };
@@ -2155,7 +2157,9 @@ fn execution_failure_outcome(
     let destination = plan.destination.clone();
     let code = match failure.code {
         "description_failed" => "create.description_failed".into(),
-        "parent_record_failed" => format!("{command}.parent_record_failed"),
+        "parent_record_unverified" | "parent_record_failed" => {
+            format!("{command}.parent_record_failed")
+        }
         "include_failed" => format!("{command}.include_failed"),
         "setup_failed" => format!("{command}.setup_failed"),
         "plan_stale" => format!("{command}.plan_stale"),
@@ -2555,6 +2559,48 @@ fn plan_source(
     }
 }
 
+enum ParentRecordFailure {
+    Unverified(anyhow::Error),
+    Write(anyhow::Error),
+}
+
+fn publish_parent(
+    repository: &Repository,
+    mutation: WorktreeMutation<'_>,
+    record: &ParentEffectDetails<'_>,
+) -> std::result::Result<(), ParentRecordFailure> {
+    let verify = || -> Result<LineageLease> {
+        let lease = LineageLease::try_acquire(repository)?.context(
+            "another Pando operation is updating branch lineage; wait for it to finish and inspect the lineage before setting a parent manually",
+        )?;
+        // Worktree creation runs outside the lease: its new branch may have
+        // become a merge target before we can publish its own parent record.
+        let snapshot = Snapshot::observe(repository)?;
+        if snapshot.local_commit(record.branch).is_none()
+            || snapshot.local_commit(record.parent).is_none()
+        {
+            bail!(
+                "the new branch or its planned parent no longer exists; inspect the lineage before setting a parent manually"
+            );
+        }
+        if snapshot
+            .child_on_parent_path(record.branch, record.parent)
+            .is_some()
+        {
+            bail!(
+                "recording {:?} as the parent of {:?} would create a cycle; reconcile the recorded lineage before setting a parent manually",
+                record.parent,
+                record.branch,
+            );
+        }
+        Ok(lease)
+    };
+    let lease = verify().map_err(ParentRecordFailure::Unverified)?;
+    mutation
+        .record_parent(&lease, record.branch, record.parent, Some(record.tip))
+        .map_err(ParentRecordFailure::Write)
+}
+
 /// Executes a navigation or creation plan without reclassifying its branch.
 ///
 /// Setup and hook observations may be presented live or retained for replay,
@@ -2689,12 +2735,18 @@ fn execute(
             .position(|effect| effect.action == "record_parent")
             .expect("parent plans carry a record effect");
         effects[index].attempted = true;
-        if let Err(error) = mutation.record_parent(record.branch, record.parent, record.tip) {
+        if let Err(error) = publish_parent(repository, mutation, &record) {
+            // Do not offer an exact config write when checking that write
+            // against the current lineage failed.
+            let (code, error) = match error {
+                ParentRecordFailure::Unverified(error) => ("parent_record_unverified", error),
+                ParentRecordFailure::Write(error) => ("parent_record_failed", error),
+            };
             return Err(if let Some(incomplete) = incomplete {
                 let value = incomplete.post_creation_failed(error);
-                failure("parent_record_failed", value.error, effects, true, true)
+                failure(code, value.error, effects, true, true)
             } else {
-                failure("parent_record_failed", error, effects, true, false)
+                failure(code, error, effects, true, false)
             });
         }
         effects[index].completed = true;

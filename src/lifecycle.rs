@@ -25,7 +25,7 @@ use crate::{
     branch::{Snapshot, TargetError, TargetSource},
     config::{EffectiveConfig, HookPhase},
     git::{
-        self, HistoryObservation, LifecycleMutation, LifecycleOutput, Repository,
+        self, HistoryObservation, LifecycleMutation, LifecycleOutput, LineageLease, Repository,
         RepositoryObservation,
     },
     hash,
@@ -586,6 +586,7 @@ pub struct MergeDiagnostic {
 /// Typed failure returned at the plan-to-execution seam.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum MergeExecutionFailureKind {
+    Busy,
     StalePlan,
     Journal,
     Rebase,
@@ -697,6 +698,11 @@ const MERGE_FAILURE_RULES: &[MergeFailureRule] = &[
         MergePhase::Validation,
         MergeExecutionFailureKind::Validation,
         "merge.validation_failed",
+    ),
+    failure_rule(
+        MergePhase::Integration,
+        MergeExecutionFailureKind::Busy,
+        "merge.busy",
     ),
     failure_rule(
         MergePhase::Integration,
@@ -3294,6 +3300,31 @@ fn run_validation_step(
     Ok(candidate)
 }
 
+fn acquire_merge_lineage(
+    repository: &Repository,
+    integrating: bool,
+) -> std::result::Result<LineageLease, DriverStepFailure> {
+    let (busy, failed) = if integrating {
+        (
+            MergeExecutionFailureKind::Busy,
+            MergeExecutionFailureKind::Integration,
+        )
+    } else {
+        (
+            MergeExecutionFailureKind::Cleanup,
+            MergeExecutionFailureKind::Cleanup,
+        )
+    };
+    LineageLease::try_acquire(repository)
+        .map_err(|error| DriverStepFailure::new(failed, format_args!("{error:#}")))?
+        .ok_or_else(|| {
+            DriverStepFailure::new(
+                busy,
+                "another Pando operation is updating branch lineage; retry after it finishes",
+            )
+        })
+}
+
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn run_integration_step(
     plan: &MergePlan,
@@ -3303,7 +3334,10 @@ fn run_integration_step(
     effects: &mut MergeEffects,
     diagnostics: &mut Vec<MergeDiagnostic>,
     observations: &mut journaled_merge::Observations,
-) -> std::result::Result<(), DriverStepFailure> {
+) -> std::result::Result<LineageLease, DriverStepFailure> {
+    // The topic lease is already held. Take the repository lease only now,
+    // after approvals and validation hooks, and hand it to reparenting.
+    let lease = acquire_merge_lineage(&plan.repository, true)?;
     let current = plan.repository.current();
     let current_history = HistoryObservation::new(&current.path);
     let target_history = HistoryObservation::new(&plan.target_worktree);
@@ -3382,7 +3416,8 @@ fn run_integration_step(
     effects.mark(MergeAction::FastForwardMerge, true, true);
     state.cleanup_pending = true;
     write_journal(&plan.repository.common_dir, state)
-        .map_err(|error| DriverStepFailure::new(MergeExecutionFailureKind::Journal, error))
+        .map_err(|error| DriverStepFailure::new(MergeExecutionFailureKind::Journal, error))?;
+    Ok(lease)
 }
 
 fn refined_child_tip<'a>(
@@ -3412,11 +3447,16 @@ fn refined_child_tip<'a>(
 fn run_reparent_step(
     plan: &MergePlan,
     state: &MergeJournal,
+    lease: Option<LineageLease>,
     effects: &mut MergeEffects,
     observations: &mut journaled_merge::Observations,
 ) -> std::result::Result<(), DriverStepFailure> {
-    // Observe again after potential hooks and history rewrites. Only the
-    // branches that still name the landed source may be changed.
+    let lease = match lease {
+        Some(lease) => lease,
+        None => acquire_merge_lineage(&plan.repository, false)?,
+    };
+    // Observe again after potential native Git hooks and history rewrites.
+    // Only the branches that still name the landed source may be changed.
     let snapshot = Snapshot::observe(&plan.repository)
         .map_err(|error| DriverStepFailure::new(MergeExecutionFailureKind::Cleanup, error))?;
     let history = HistoryObservation::new(&plan.target_worktree);
@@ -3465,9 +3505,13 @@ fn run_reparent_step(
                 .with_context(|| {
                     format!("cannot verify the replay boundary for child {branch:?}")
                 })?;
-                mutation.reparent(branch, target, tip).with_context(|| {
-                    format!("failed to reparent branch {branch:?} from {source:?} to {target:?}")
-                })?;
+                mutation
+                    .record_parent(&lease, branch, target, tip)
+                    .with_context(|| {
+                        format!(
+                            "failed to reparent branch {branch:?} from {source:?} to {target:?}"
+                        )
+                    })?;
                 rewritten.push(ChildReparent {
                     branch,
                     from: source,
@@ -3619,6 +3663,7 @@ fn execute_merge(
     };
     let mut machine_result = merge_machine::StepResult::Start;
     let mut validated_candidate = None;
+    let mut lineage_lease = None;
     let mut terminal_outcome = None;
     loop {
         let snapshot = merge_machine_snapshot(plan, &state, &effects, changes);
@@ -3693,7 +3738,8 @@ fn execute_merge(
                         &mut effects,
                         &mut diagnostics,
                         observations,
-                    ),
+                    )
+                    .map(|lease| lineage_lease = Some(lease)),
                     merge_machine::Step::RecordObservedIntegration => {
                         effects.mark(MergeAction::FastForwardMerge, false, true);
                         if state.cleanup_pending {
@@ -3705,9 +3751,13 @@ fn execute_merge(
                             })
                         }
                     }
-                    merge_machine::Step::ReparentChildren => {
-                        run_reparent_step(plan, &state, &mut effects, observations)
-                    }
+                    merge_machine::Step::ReparentChildren => run_reparent_step(
+                        plan,
+                        &state,
+                        lineage_lease.take(),
+                        &mut effects,
+                        observations,
+                    ),
                     merge_machine::Step::Cleanup => {
                         let outcome = execute_merge_cleanup(
                             plan,
@@ -4882,6 +4932,11 @@ mod journal_tests {
                 MergePhase::Validation,
                 MergeExecutionFailureKind::Validation,
                 "merge.validation_failed",
+            ),
+            (
+                MergePhase::Integration,
+                MergeExecutionFailureKind::Busy,
+                "merge.busy",
             ),
             (
                 MergePhase::Integration,

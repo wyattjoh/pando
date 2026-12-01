@@ -271,7 +271,13 @@ Crash-recoverable and safe to re-invoke: before its first Git mutation,
 `merge` records the topic worktree/branch, target branch, and initial
 rebase/squash/cleanup policy under Git's common state directory. A per-topic
 lease returns `merge.busy` before hooks when another process already owns the
-same lifecycle. A retry must repeat `--into` exactly, including whether it was omitted; a mismatch returns `merge.policy_conflict`. A later invocation resumes the pinned target/policy with source `journal`, even if the parent record changes, including
+same lifecycle. A separate repository-wide lineage lease serializes the
+final check, fast-forward, and reparenting with other Pando merges and parent
+record writes. Contention before fast-forward returns `merge.busy`; if the
+merge already landed, it returns `merge.cleanup_failed` without removing the
+topic or its journal. Wait for the other operation and use `merge.retry`.
+Pando approvals and configured hooks run outside the repository lease; native
+Git commands do not honor it. A retry must repeat `--into` exactly, including whether it was omitted; a mismatch returns `merge.policy_conflict`. A later invocation resumes the pinned target/policy with source `journal`, even if the parent record changes, including
 continuing through rebase conflicts, recognizing an already-completed
 fast-forward, or retrying cleanup without rerunning validated hooks. Source or
 target drift returns `merge.stale_plan` rather than replanning.

@@ -76,7 +76,8 @@ to `"success"` or `"error"`. Dry-run mutating requests use
 `switch` and `create` requests accept `input.from` for a genuinely new
 branch. A local branch passed in `from` becomes the recorded parent and adds
 `result.parent` and a `record_parent` effect. On `*.parent_record_failed`,
-the worktree remains; follow the `git.set_branch_parent` recovery action.
+the worktree remains. Follow `git.set_branch_parent` if offered; otherwise
+inspect the lineage before setting a parent manually.
 `switch` still requires human approval to create a new branch.
 `create` requests may include `input.description` to set the repository-local
 Git branch description as part of creation, so do not follow a successful
@@ -309,7 +310,10 @@ target (`reparent_children` in JSON), without moving a valid replay boundary
 backward. Fresh merges into recorded descendants fail with
 `merge.target_descendant`; `git.inspect_branch_parent` is a read-only next
 step. Pick a target outside the topic's descendants. On a pinned retry,
-reconcile the lineage and repeat the original flags instead. If the parent
+reconcile the lineage and repeat the original flags instead. Pando serializes
+lineage changes within one repository: `merge.busy` can block integration,
+while `merge.cleanup_failed` can block reparenting after landing. Wait for the
+other operation and follow `merge.retry` with the pinned input. If the parent
 was squash-merged on the forge, Pando cannot detect it; use `--into <target>`
 to choose the landing branch explicitly.
 
