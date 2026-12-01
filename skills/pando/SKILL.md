@@ -106,7 +106,7 @@ for leaf contracts and approval rules.
 | `commit [-m MSG] [--stage-all] [--dry-run]` | Commit the existing index, optionally staging every change first | [`references/commands/commit.md`](references/commands/commit.md) |
 | `trust [--dry-run] <subcommand>` | Inspect, approve, or revoke hook-phase, commit-generation, squash-message-generation, or PR-generation trust. Subcommands: `status`, `reset`, `commit-status`, `commit-reset`, `commit-approve`, `merge-status`, `merge-reset`, `merge-approve`, `pr-status`, `pr-reset`, `pr-approve` | [`references/commands/trust.md`](references/commands/trust.md) |
 | `install [--dry-run] [--no-guide]` | Install the managed zsh integration, then configure Pando interactively with a connected agent | [`references/commands/install.md`](references/commands/install.md) |
-| `pr create` | Create a draft or ready pull request from a published topic branch | [`references/commands/pr.md`](references/commands/pr.md) |
+| `pr create [--base <branch>]` | Publish the current topic and create a draft or ready pull request against the selected base | [`references/commands/pr.md`](references/commands/pr.md) |
 
 ## Common workflows
 
@@ -250,12 +250,12 @@ rationale in `docs/adr/0002-render-typed-command-outcomes.md`
 
 ### Create a pull request on GitHub, Gitea, or Forgejo
 
-Use `pando pr create --remote <name>` (or `input.remote` in JSON) when the
-head branch belongs on a personal fork. Remote precedence is explicit remote,
-then the branch upstream, then `origin`, then a sole configured remote. The
-resolved target branch must have an upstream forge remote, which supplies the
-base repository. Fork heads use `owner:branch`; preflight and dry-run resolve
-both repositories before any push.
+Set `input.base` (`--base <branch>` in human mode) to target a branch such as
+another topic in a stack. A dry run reports `base_branch` and `base_source`.
+The base repository comes from the base branch's upstream, or from the head
+remote if it already tracks that base branch. Pando never pushes or fetches the
+base. See the [PR reference](references/commands/pr.md) for typed errors and
+head remote selection, including `input.remote` for publishing to a fork.
 
 `pr.provider` defaults to `auto`: github.com uses `gh`, while another host uses
 `tea` when `tea login list --output json` has a matching Gitea or Forgejo login.

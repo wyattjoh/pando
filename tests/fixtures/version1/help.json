@@ -3453,6 +3453,8 @@
         "pr.remote_selection",
         "provider.unsupported",
         "pr.invalid_source",
+        "pr.invalid_base",
+        "pr.base_unpublished",
         "provider.unauthenticated",
         "provider.preflight_failed",
         "pr.already_exists",
@@ -3467,6 +3469,13 @@
           "Request": {
             "additionalProperties": false,
             "properties": {
+              "base": {
+                "default": null,
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
               "description": {
                 "default": null,
                 "type": [
@@ -3700,6 +3709,20 @@
         "type": "object"
       },
       "result_schema": {
+        "$defs": {
+          "TargetSource": {
+            "description": "Origin of a target selected from a snapshot.",
+            "enum": [
+              "argument",
+              "parent",
+              "local",
+              "shared",
+              "global",
+              "fallback"
+            ],
+            "type": "string"
+          }
+        },
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "oneOf": [
           {
@@ -3709,6 +3732,9 @@
               },
               "base_repository": {
                 "type": "string"
+              },
+              "base_source": {
+                "$ref": "#/$defs/TargetSource"
               },
               "draft": {
                 "type": "boolean"
@@ -3736,6 +3762,7 @@
               "provider",
               "base_repository",
               "base_branch",
+              "base_source",
               "head_repository",
               "head_branch",
               "remote",

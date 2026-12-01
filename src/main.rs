@@ -170,6 +170,9 @@ enum PrCommand {
         /// Select the remote that owns the pull request head.
         #[arg(long)]
         remote: Option<String>,
+        /// Target this branch instead of the default pull request base.
+        #[arg(long, value_name = "BRANCH")]
+        base: Option<String>,
         #[arg(long)]
         force: bool,
         /// Commit all changes and create a ready pull request without confirmation.
@@ -450,6 +453,7 @@ fn run(cli: Cli) -> Result<()> {
                     status,
                     dry_run,
                     remote,
+                    base,
                     force,
                     yolo,
                 },
@@ -462,6 +466,7 @@ fn run(cli: Cli) -> Result<()> {
             force,
             yolo,
             remote,
+            base,
             json,
             request_mode,
         }),

@@ -106,13 +106,25 @@ impl<'repository> Snapshot<'repository> {
         self.remote_commits.get(reference).map(String::as_str)
     }
 
+    /// Returns the fetched identity of a branch on the selected remote.
+    pub(crate) fn remote_branch_commit(&self, remote: &str, branch: &str) -> Option<&str> {
+        self.remote_commit(&format!("{remote}/{branch}"))
+    }
+
+    /// Checks whether any configured remote tracks this branch.
+    pub(crate) fn has_remote_branch(&self, branch: &str) -> bool {
+        self.remotes
+            .iter()
+            .any(|remote| self.remote_branch_commit(remote, branch).is_some())
+    }
+
     /// Validates a branch name through Git's canonical ref-name parser.
     pub(crate) fn validate(&self, branch: &str) -> Result<()> {
         git::validate_branch_name(&self.repository.current().path, branch)
     }
 
     /// Resolves the target branch from this observation epoch.
-    pub(crate) fn target(&self, configured: Option<&str>) -> Result<String> {
+    fn target(&self, configured: Option<&str>) -> Result<String> {
         if let Some(branch) = configured {
             return Ok(branch.to_owned());
         }
@@ -125,14 +137,14 @@ impl<'repository> Snapshot<'repository> {
             .context("no target branch is configured and no fallback branch exists; configure worktrees.target-branch or create main/master")
     }
 
-    /// Resolves a merge target and pins source and target identities to this epoch.
-    pub(crate) fn merge_target(
+    /// Selects a target name and reports where it came from, before command-specific validation.
+    pub(crate) fn select_target(
         &self,
         requested: Option<&str>,
         parent: Option<&str>,
         configured: Option<&str>,
         config_source: Option<GenerationSource>,
-    ) -> Result<MergeTarget> {
+    ) -> Result<TargetSelection> {
         let (selection, source) = if let Some(branch) = requested {
             (Some(branch), TargetSource::Argument)
         } else if let Some(branch) = parent {
@@ -148,7 +160,22 @@ impl<'repository> Snapshot<'repository> {
                 },
             )
         };
-        let branch = self.target(selection)?;
+        Ok(TargetSelection {
+            branch: self.target(selection)?,
+            source,
+        })
+    }
+
+    /// Resolves a merge target and pins source and target identities to this epoch.
+    pub(crate) fn merge_target(
+        &self,
+        requested: Option<&str>,
+        parent: Option<&str>,
+        configured: Option<&str>,
+        config_source: Option<GenerationSource>,
+    ) -> Result<MergeTarget> {
+        let TargetSelection { branch, source } =
+            self.select_target(requested, parent, configured, config_source)?;
         let target_commit = self
             .local_commits
             .get(&branch)
@@ -323,8 +350,15 @@ fn configured_remote<'a>(remotes: &'a [String], spec: &'a str) -> Option<(&'a st
         .max_by_key(|(remote, _)| remote.len())
 }
 
+/// Selected target name and its source, shared by merge and pull requests.
+pub(crate) struct TargetSelection {
+    pub(crate) branch: String,
+    pub(crate) source: TargetSource,
+}
+
 /// Origin of a target selected from a snapshot.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, schemars::JsonSchema, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
 pub(crate) enum TargetSource {
     Argument,
     Parent,

@@ -15,6 +15,8 @@ use std::{
 use cliclack::confirm;
 use console::{Key, Term};
 
+use crate::branch::{TargetSelection, TargetSource};
+
 mod provider;
 
 #[derive(
@@ -43,6 +45,8 @@ pub struct Request {
     pub dry_run: bool,
     #[serde(default)]
     pub remote: Option<String>,
+    #[serde(default)]
+    pub base: Option<String>,
 }
 pub(crate) const ERRORS: &[&str] = &[
     "cli.invalid_arguments",
@@ -54,6 +58,8 @@ pub(crate) const ERRORS: &[&str] = &[
     "pr.remote_selection",
     "provider.unsupported",
     "pr.invalid_source",
+    "pr.invalid_base",
+    "pr.base_unpublished",
     "provider.unauthenticated",
     "provider.preflight_failed",
     "pr.already_exists",
@@ -71,6 +77,7 @@ pub(crate) enum PrResult {
         provider: String,
         base_repository: String,
         base_branch: String,
+        base_source: TargetSource,
         head_repository: String,
         head_branch: String,
         remote: String,
@@ -134,6 +141,7 @@ pub struct Invocation {
     pub json: bool,
     pub request_mode: bool,
     pub remote: Option<String>,
+    pub base: Option<String>,
 }
 /// Creates a pull request after validating repository and provider state.
 ///
@@ -156,12 +164,20 @@ pub fn run(inv: Invocation) -> Result<()> {
                 true,
                 false,
                 inv.remote,
+                inv.base.as_deref(),
             )?,
             false,
             None,
         );
     }
     if inv.request_mode {
+        if inv.base.is_some() {
+            return render_failure(
+                "json.invalid_request",
+                "--base is forbidden with --input-output json; use input.base instead",
+                None,
+            );
+        }
         if inv.title.is_some() || inv.description.is_some() || inv.description_file.is_some() {
             bail!("json.invalid_request: command options are forbidden with --input-output json");
         }
@@ -204,6 +220,7 @@ pub fn run(inv: Invocation) -> Result<()> {
                 false,
                 true,
                 r.remote,
+                r.base.as_deref(),
             )?,
             true,
             request.request_id,
@@ -223,6 +240,7 @@ pub fn run(inv: Invocation) -> Result<()> {
             false,
             inv.json,
             inv.remote,
+            inv.base.as_deref(),
         )?,
         inv.json,
         None,
@@ -256,6 +274,7 @@ fn execute(
     yolo: bool,
     json_mode: bool,
     requested_remote: Option<String>,
+    requested_base: Option<&str>,
 ) -> Result<PrOutcome> {
     let cwd = env::current_dir()?;
     let repo = crate::git::RepositoryObservation::new(&cwd).repository()?;
@@ -280,12 +299,36 @@ fn execute(
         }
     }
     let snapshot = crate::branch::Snapshot::observe(&repo)?;
-    let base = snapshot.target(config.target_branch.as_deref())?;
+    let TargetSelection {
+        branch: base,
+        source: base_source,
+    } = match snapshot.select_target(
+        requested_base,
+        None,
+        config.target_branch.as_deref(),
+        config.target_branch_source,
+    ) {
+        Ok(selection) => selection,
+        Err(error) => return fail(json_mode, "pr.invalid_base", &format!("{error:#}")),
+    };
     let head = repo.current_branch()?.to_owned();
-    let base_remote = snapshot
-        .upstream_remote(&base)?
-        .context("target branch has no upstream; cannot resolve base repository")?;
-    let base_url = snapshot.remote_url(&base_remote)?.to_owned();
+    if head == base {
+        return fail(
+            json_mode,
+            "pr.invalid_source",
+            "current branch cannot also be the pull request base",
+        );
+    }
+    let local_base_commit = snapshot.local_commit(&base);
+    if local_base_commit.is_none() && !snapshot.has_remote_branch(&base) {
+        return fail(
+            json_mode,
+            "pr.invalid_base",
+            &format!(
+                "pull request base {base:?} is neither a local nor a fetched remote-tracking branch"
+            ),
+        );
+    }
     let push_plan = match snapshot.publication(&head, requested_remote.as_deref()) {
         Ok(crate::branch::PushResolution::Planned(plan)) => plan,
         Ok(crate::branch::PushResolution::Ambiguous(remotes)) if !json_mode && !force => {
@@ -317,9 +360,29 @@ fn execute(
         }
         Err(error) => return fail(json_mode, "pr.remote_selection", &format!("{error:#}")),
     };
-    let head_url = snapshot.remote_url(&push_plan.remote)?.to_owned();
+    let (base_remote, base_commit) = if let (Some(commit), Some(upstream)) =
+        (local_base_commit, snapshot.upstream_remote(&base)?)
+    {
+        (upstream, commit)
+    } else if let Some(commit) = snapshot.remote_branch_commit(&push_plan.remote, &base) {
+        (
+            push_plan.remote.clone(),
+            local_base_commit.unwrap_or(commit),
+        )
+    } else {
+        return fail(
+            json_mode,
+            "pr.base_unpublished",
+            &format!(
+                "pull request base {base:?} has no upstream or remote-tracking ref on head remote {:?}; publish the base there with 'git push <head-remote> <base-branch>', or configure its upstream on another remote",
+                push_plan.remote
+            ),
+        );
+    };
+    let base_url = snapshot.remote_url(&base_remote)?;
+    let head_url = snapshot.remote_url(&push_plan.remote)?;
     let mut resolved_provider =
-        match provider::resolve(config.pr_provider, &base_url, &head_url, &head) {
+        match provider::resolve(config.pr_provider, base_url, head_url, &head) {
             Ok(provider) => provider,
             Err(error) => return fail(json_mode, "provider.unsupported", &format!("{error:#}")),
         };
@@ -327,13 +390,6 @@ fn execute(
     let base_repo = resolved_provider.base_repository.clone();
     let head_owner = resolved_provider.head_owner.clone();
     let head_ref = resolved_provider.head_ref.clone();
-    if head == base {
-        return fail(
-            json_mode,
-            "pr.invalid_source",
-            "current branch is the configured target branch",
-        );
-    }
     let interactive = io::stdin().is_terminal() && io::stderr().is_terminal();
     if !(force || dry || json_mode || interactive) {
         return fail(
@@ -375,7 +431,7 @@ fn execute(
         .is_dirty();
     if dirty {
         if force && !yolo {
-            return fail_dirty(json_mode);
+            return fail_dirty(requested_base);
         }
         if yolo {
             crate::commit::run(crate::commit::Invocation {
@@ -428,6 +484,7 @@ fn execute(
             &repo,
             &config,
             &base,
+            base_commit,
             &head,
             title.as_deref(),
             body.as_deref(),
@@ -491,6 +548,7 @@ fn execute(
                 provider: provider_name.into(),
                 base_repository: base_repo,
                 base_branch: base.clone(),
+                base_source,
                 head_repository: head_owner,
                 head_branch: head.clone(),
                 remote: push_plan.remote,
@@ -533,7 +591,7 @@ fn execute(
             },
             effects: vec![effect("git.push", true, false, Some(push_effect))],
             diagnostics: diagnostic("git.push", &format!("{error:#}")),
-            recovery: vec![retry_action()],
+            recovery: vec![retry_action(requested_base)],
         });
     }
     let create_request = provider::CreatePullRequest {
@@ -572,7 +630,7 @@ fn execute(
                     effect("provider.create", true, false, None),
                 ],
                 diagnostics: diagnostic("provider.create", &format!("{error:#}")),
-                recovery: vec![retry_action()],
+                recovery: vec![retry_action(requested_base)],
             });
         }
     };
@@ -605,6 +663,7 @@ fn generate_metadata(
     repo: &crate::git::Repository,
     config: &crate::config::EffectiveConfig,
     base: &str,
+    base_commit: &str,
     head: &str,
     title: Option<&str>,
     body: Option<&str>,
@@ -623,8 +682,8 @@ fn generate_metadata(
         .map_or("(unknown)".into(), |value| {
             value.to_string_lossy().into_owned()
         });
-    let changes =
-        crate::git::HistoryObservation::new(&repo.current().path).pull_request_changes(base)?;
+    let changes = crate::git::HistoryObservation::new(&repo.current().path)
+        .pull_request_changes(base_commit)?;
     let explicit_title = title.unwrap_or("");
     let explicit_description = body.unwrap_or("");
     let prompt = if let Some(template) = config.pr_generation.template.as_ref() {
@@ -922,8 +981,23 @@ fn render_outcome(outcome: PrOutcome, json_mode: bool, request_id: Option<String
         Ok(PrResult::Created { url, .. }) => {
             crate::ui::finish(crate::ui::success_style().apply_to(url))
         }
-        Ok(PrResult::DryRun { .. }) => {
-            crate::ui::finish(crate::ui::success_style().apply_to("Pull request dry-run complete."))
+        Ok(PrResult::DryRun {
+            base_repository,
+            base_branch,
+            base_source,
+            ..
+        }) => {
+            let source = match base_source {
+                TargetSource::Argument => "argument --base",
+                TargetSource::Parent => "recorded parent",
+                TargetSource::Local => ".pando.local.yaml",
+                TargetSource::Shared => ".pando.yaml",
+                TargetSource::Global => "global config",
+                TargetSource::Fallback => "fallback",
+            };
+            crate::ui::finish(crate::ui::success_style().apply_to(format!(
+                "Pull request dry-run complete. Base: {base_repository}:{base_branch} ({source})."
+            )))
         }
         Err(error) => bail!("{}: {}", error.code, error.message),
     }
@@ -966,7 +1040,11 @@ fn diagnostic(source: &str, content: &str) -> Vec<crate::protocol::Diagnostic> {
     }]
 }
 
-fn retry_action() -> crate::protocol::RecoveryAction<Value> {
+fn retry_action(requested_base: Option<&str>) -> crate::protocol::RecoveryAction<Value> {
+    let mut argv = vec!["pando".into(), "pr".into(), "create".into()];
+    if let Some(base) = requested_base {
+        argv.extend(["--base".into(), base.into()]);
+    }
     crate::protocol::RecoveryAction {
         action: "retry".into(),
         description: "Fix the failed publication step, then retry PR creation. Do not force-push."
@@ -974,7 +1052,7 @@ fn retry_action() -> crate::protocol::RecoveryAction<Value> {
         mutation: crate::protocol::MutationClass::None,
         requires_human_approval: true,
         invocation: crate::protocol::RecoveryInvocation {
-            argv: vec!["pando".into(), "pr".into(), "create".into()],
+            argv,
             stdin: None,
             working_directory: None,
         },
@@ -982,7 +1060,7 @@ fn retry_action() -> crate::protocol::RecoveryAction<Value> {
 }
 
 #[allow(clippy::unnecessary_wraps)]
-fn fail_dirty(_json_mode: bool) -> Result<PrOutcome> {
+fn fail_dirty(requested_base: Option<&str>) -> Result<PrOutcome> {
     Ok(PrOutcome {
         result: Err(PrFailure {
             code: "repository.dirty",
@@ -994,7 +1072,7 @@ fn fail_dirty(_json_mode: bool) -> Result<PrOutcome> {
         },
         effects: Vec::new(),
         diagnostics: Vec::new(),
-        recovery: vec![retry_action()],
+        recovery: vec![retry_action(requested_base)],
     })
 }
 

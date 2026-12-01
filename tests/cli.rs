@@ -4904,6 +4904,33 @@ fn pr_request_mode_rejects_invalid_documents_with_one_failed_response() {
 }
 
 #[test]
+fn pr_request_mode_rejects_an_argv_base() {
+    let output = Command::cargo_bin("pando")
+        .unwrap()
+        .args([
+            "pr",
+            "create",
+            "--input-output",
+            "json",
+            "--base",
+            "feature-a",
+        ])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+
+    assert_eq!(output.status.code(), Some(1));
+    let response = assert_json_pure(&output);
+    assert_eq!(response["error"]["code"], "json.invalid_request");
+    assert!(
+        response["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("input.base")
+    );
+}
+
+#[test]
 fn pr_exact_leaf_help_describes_the_pr_contract() {
     let output = Command::cargo_bin("pando")
         .unwrap()
@@ -4921,14 +4948,24 @@ fn pr_exact_leaf_help_describes_the_pr_contract() {
             .to_string()
             .contains("description_file")
     );
-    assert!(result["result_schema"].to_string().contains("head_branch"));
     assert!(
-        result["error_codes"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|code| code == "provider.creation_failed")
+        result["request_schema"]["$defs"]["Request"]["properties"]
+            .get("base")
+            .is_some()
     );
+    assert!(result["result_schema"].to_string().contains("head_branch"));
+    assert!(result["result_schema"].to_string().contains("base_source"));
+    let error_codes = result["error_codes"].as_array().unwrap();
+    for code in [
+        "provider.creation_failed",
+        "pr.invalid_base",
+        "pr.base_unpublished",
+    ] {
+        assert!(
+            error_codes.iter().any(|entry| entry == code),
+            "missing {code}"
+        );
+    }
     assert!(
         result["actions"]
             .as_array()
@@ -5062,7 +5099,7 @@ case "$1" in
     case "$2" in
       list)
         if test -f "$TEA_CREATED"; then
-          printf '[{"url":"https://forge.example/alice/project/pulls/42","base":"main","head":"feature"}]\n'
+          printf '[{"url":"https://forge.example/alice/project/pulls/42","base":"%s","head":"%s"}]\n' "${TEA_BASE:-main}" "${TEA_HEAD:-feature}"
         else
           printf '[]\n'
         fi
@@ -5155,6 +5192,357 @@ fn pr_recovers_created_url_when_tea_does_not_print_it() {
             "pulls create --login forge --remote origin --base main --head feature --title WIP: Add tea provider --description Support Gitea and Forgejo."
         ),
         "{invocations}"
+    );
+}
+
+fn fake_gh(repo: &Repository) -> (PathBuf, PathBuf) {
+    let fake_bin = repo.temp.path().join("gh-bin");
+    fs::create_dir(&fake_bin).unwrap();
+    let capture = repo.temp.path().join("gh-args");
+    let gh = fake_bin.join("gh");
+    fs::write(
+        &gh,
+        r#"#!/bin/sh
+printf '%s\n' "$*" >> "$GH_CAPTURE"
+case "$1 $2" in
+  '--version ') printf 'gh version 2.0.0\n' ;;
+  'auth status') exit 0 ;;
+  'pr list') printf '[]\n' ;;
+  'pr create') printf 'https://github.com/alice/project/pull/42\n' ;;
+  *) exit 2 ;;
+esac
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&gh, fs::Permissions::from_mode(0o755)).unwrap();
+    (fake_bin, capture)
+}
+
+#[test]
+fn pr_explicit_base_is_previewed_and_created_by_both_providers() {
+    for provider in ["github", "tea"] {
+        let repo = Repository::new();
+        let bare = configure_test_forge_remote(&repo);
+        let (fake_bin, capture, url, create_args, created) = if provider == "github" {
+            git(
+                &repo.main,
+                [
+                    "remote",
+                    "set-url",
+                    "origin",
+                    "git@github.com:alice/project.git",
+                ],
+            );
+            let (bin, capture) = fake_gh(&repo);
+            (
+                bin,
+                capture,
+                "https://github.com/alice/project/pull/42",
+                "pr create --repo alice/project --base feature-a --head feature-b",
+                None,
+            )
+        } else {
+            let (bin, capture, created) = fake_tea_without_created_url(&repo);
+            (
+                bin,
+                capture,
+                "https://forge.example/alice/project/pulls/42",
+                "pulls create --login forge --remote origin --base feature-a --head feature-b",
+                Some(created),
+            )
+        };
+        git(&repo.main, ["branch", "feature-a"]);
+        git(&repo.main, ["push", "-u", "origin", "feature-a"]);
+        git(&repo.linked, ["branch", "-m", "feature-b"]);
+        let base_before = git_output(&bare, ["rev-parse", "refs/heads/feature-a"]);
+        let xdg = tempfile::tempdir().unwrap();
+        let path = format!("{}:{}", fake_bin.display(), std::env::var("PATH").unwrap());
+        let command = || {
+            let mut cmd = Command::cargo_bin("pando").unwrap();
+            cmd.args([
+                "pr",
+                "create",
+                "--base",
+                "feature-a",
+                "--force",
+                "--title",
+                "Stacked change",
+                "--description",
+                "Build on feature-a.",
+            ])
+            .current_dir(&repo.linked)
+            .env("XDG_CONFIG_HOME", xdg.path())
+            .env("PATH", &path)
+            .env("GH_CAPTURE", &capture)
+            .env("TEA_CAPTURE", &capture)
+            .env("TEA_BASE", "feature-a")
+            .env("TEA_HEAD", "feature-b");
+            if let Some(created) = &created {
+                cmd.env("TEA_CREATED", created);
+            }
+            cmd
+        };
+        let output = command().arg("--dry-run").output().unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{provider}: {stderr}");
+        assert_eq!(output.stdout, b"");
+        assert!(
+            stderr.contains("feature-a") && stderr.contains("argument"),
+            "{stderr}"
+        );
+        assert_eq!(
+            git_output(&bare, ["for-each-ref", "--format=%(refname)", "refs/heads"]),
+            "refs/heads/feature-a"
+        );
+        let invocations = fs::read_to_string(&capture).unwrap();
+        assert!(!invocations.contains(create_args), "{invocations}");
+        if provider == "github" {
+            assert!(
+                invocations
+                    .contains("pr list --repo alice/project --head feature-b --base feature-a"),
+                "{invocations}"
+            );
+        }
+
+        let output = command().output().unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{provider}: {stderr}");
+        assert_eq!(output.stdout, b"");
+        assert!(stderr.contains(url), "{stderr}");
+        let invocations = fs::read_to_string(&capture).unwrap();
+        assert_eq!(invocations.matches(create_args).count(), 1, "{invocations}");
+        assert_eq!(
+            git_output(&bare, ["rev-parse", "refs/heads/feature-a"]),
+            base_before
+        );
+        assert_eq!(
+            git_output(&bare, ["rev-parse", "refs/heads/feature-b"]),
+            git_output(&repo.linked, ["rev-parse", "HEAD"])
+        );
+    }
+}
+
+#[test]
+fn pr_rejects_unpublished_unknown_and_same_as_head_bases_before_publication() {
+    let repo = Repository::new();
+    let bare = configure_test_forge_remote(&repo);
+    git(&repo.main, ["branch", "local-only"]);
+    git(
+        &repo.main,
+        [
+            "remote",
+            "add",
+            "other",
+            "ssh://git@forge.example/alice/other.git",
+        ],
+    );
+    let main_head = git_output(&repo.main, ["rev-parse", "main"]);
+    git(
+        &repo.main,
+        ["update-ref", "refs/remotes/other/other-only", &main_head],
+    );
+    let (fake_bin, capture, created) = fake_tea_without_created_url(&repo);
+    let trace = repo.temp.path().join("git-trace");
+    let xdg = tempfile::tempdir().unwrap();
+
+    for (base, code, guidance) in [
+        (
+            "local-only",
+            "pr.base_unpublished",
+            "git push <head-remote> <base-branch>",
+        ),
+        ("other-only", "pr.base_unpublished", "origin"),
+        ("unknown", "pr.invalid_base", "unknown"),
+        ("feature", "pr.invalid_source", "pull request base"),
+    ] {
+        let output = Command::cargo_bin("pando")
+            .unwrap()
+            .args([
+                "pr",
+                "create",
+                "--output",
+                "json",
+                "--base",
+                base,
+                "--title",
+                "Do not publish",
+                "--description",
+                "Invalid base.",
+            ])
+            .current_dir(&repo.linked)
+            .env("XDG_CONFIG_HOME", xdg.path())
+            .env(
+                "PATH",
+                format!("{}:{}", fake_bin.display(), std::env::var("PATH").unwrap()),
+            )
+            .env("TEA_CAPTURE", &capture)
+            .env("TEA_CREATED", &created)
+            .env("GIT_TRACE", &trace)
+            .env("GIT_ALLOW_PROTOCOL", "file")
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1), "{base}");
+        let response = assert_json_pure(&output);
+        assert_eq!(response["error"]["code"], code, "{response}");
+        assert!(
+            response["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains(guidance),
+            "{response}"
+        );
+        assert_eq!(response["effects"], serde_json::json!([]));
+    }
+    assert!(!capture.exists());
+    let commands = fs::read_to_string(trace).unwrap();
+    assert!(
+        !commands.contains("built-in: git push") && !commands.contains("built-in: git fetch"),
+        "{commands}"
+    );
+    assert_eq!(git_output(&bare, ["for-each-ref", "refs/heads"]), "");
+}
+
+#[test]
+fn pr_json_preview_reports_base_source_and_uses_head_remote_for_untracked_base() {
+    let repo = Repository::new();
+    let bare = configure_test_forge_remote(&repo);
+    git(
+        &repo.main,
+        [
+            "remote",
+            "add",
+            "fork",
+            "ssh://git@forge.example/bob/fork.git",
+        ],
+    );
+    git(
+        &repo.main,
+        ["config", "remote.fork.pushurl", bare.to_str().unwrap()],
+    );
+    git(&repo.main, ["branch", "feature-a"]);
+    git(&repo.main, ["push", "fork", "feature-a"]);
+    let (fake_bin, capture, created) = fake_tea_without_created_url(&repo);
+    let path = format!("{}:{}", fake_bin.display(), std::env::var("PATH").unwrap());
+    let xdg = tempfile::tempdir().unwrap();
+    let global = xdg.path().join("pando/config.yaml");
+    fs::create_dir_all(global.parent().unwrap()).unwrap();
+    let config = "worktrees:\n  target-branch: main\n";
+    fs::write(&global, config).unwrap();
+    fs::write(repo.linked.join(".pando.yaml"), config).unwrap();
+    git(&repo.linked, ["add", ".pando.yaml"]);
+    git(&repo.linked, ["commit", "-m", "configure shared target"]);
+    write_ignored_local_config(&repo, config);
+
+    for source in ["argument", "local", "shared", "global", "fallback"] {
+        let mut input = serde_json::json!({
+            "title": "Stacked PR", "description": "Preview", "dry_run": true, "remote": "fork"
+        });
+        let (expected_branch, base_repository) = if source == "argument" {
+            input["base"] = "feature-a".into();
+            ("feature-a", "bob/fork")
+        } else {
+            ("main", "alice/project")
+        };
+        let request =
+            serde_json::json!({"schema_version": 1, "request_id": source, "input": input});
+        let output = json_command_with_env(
+            &repo.linked,
+            &["pr", "create", "--input-output", "json"],
+            Some(&request),
+            &[
+                ("XDG_CONFIG_HOME", xdg.path()),
+                ("PATH", Path::new(&path)),
+                ("TEA_CAPTURE", &capture),
+                ("TEA_CREATED", &created),
+            ],
+        );
+        let response = assert_json_pure(&output);
+        assert!(output.status.success(), "{response}");
+        assert_eq!(response["request_id"], source);
+        assert_eq!(response["result"]["base_source"], source);
+        assert_eq!(response["result"]["base_branch"], expected_branch);
+        assert_eq!(response["result"]["base_repository"], base_repository);
+        assert_eq!(response["result"]["remote"], "fork");
+        assert_eq!(response["effects"][0]["attempted"], false);
+        assert_eq!(response["effects"][1]["attempted"], false);
+        match source {
+            "local" => fs::remove_file(repo.main.join(".pando.local.yaml")).unwrap(),
+            "shared" => {
+                git(&repo.linked, ["rm", ".pando.yaml"]);
+                git(&repo.linked, ["commit", "-m", "remove shared target"]);
+            }
+            "global" => fs::remove_file(&global).unwrap(),
+            _ => {}
+        }
+    }
+    assert!(!created.exists());
+    assert_eq!(
+        git_output(&bare, ["for-each-ref", "--format=%(refname)", "refs/heads"]),
+        "refs/heads/feature-a"
+    );
+}
+
+#[test]
+fn pr_remote_only_base_supports_generated_metadata() {
+    let repo = Repository::new();
+    let bare = configure_test_forge_remote(&repo);
+    git(&repo.main, ["branch", "feature-a"]);
+    git(&repo.main, ["push", "origin", "feature-a"]);
+    git(&repo.main, ["branch", "-D", "feature-a"]);
+    git(
+        &repo.linked,
+        ["commit", "--allow-empty", "-m", "feature-only commit"],
+    );
+    let (fake_bin, capture, created) = fake_tea_without_created_url(&repo);
+    let path = format!("{}:{}", fake_bin.display(), std::env::var("PATH").unwrap());
+    let xdg = tempfile::tempdir().unwrap();
+    let global = xdg.path().join("pando/config.yaml");
+    fs::create_dir_all(global.parent().unwrap()).unwrap();
+    fs::write(
+        global,
+        r#"pr:
+  generation:
+    command: |
+      title=$(cat)
+      printf '# %s\n\nGenerated body.\n' "$title"
+    template: '{{ base }} / {{ git_commit_subjects | trim }}'
+"#,
+    )
+    .unwrap();
+    let request = serde_json::json!({"schema_version": 1, "input": {"base": "feature-a"}});
+    let env = [
+        ("XDG_CONFIG_HOME", xdg.path()),
+        ("PATH", Path::new(&path)),
+        ("TEA_CAPTURE", capture.as_path()),
+        ("TEA_CREATED", created.as_path()),
+        ("TEA_BASE", Path::new("feature-a")),
+    ];
+    let args = ["pr", "create", "--input-output", "json"];
+    let mut failing_env = env.to_vec();
+    failing_env.push(("TEA_FAIL_CREATE", Path::new("rejected")));
+    let output = json_command_with_env(&repo.linked, &args, Some(&request), &failing_env);
+    assert_eq!(output.status.code(), Some(1));
+    let response = assert_json_pure(&output);
+    assert_eq!(response["error"]["code"], "provider.creation_failed");
+    assert_eq!(
+        response["next_steps"][0]["invocation"]["argv"],
+        serde_json::json!(["pando", "pr", "create", "--base", "feature-a"])
+    );
+
+    let output = json_command_with_env(&repo.linked, &args, Some(&request), &env);
+    let response = assert_json_pure(&output);
+    assert!(output.status.success(), "{response}");
+    assert_eq!(response["result"]["outcome"], "created");
+    assert_eq!(response["result"]["base_branch"], "feature-a");
+    assert!(created.exists());
+    let invocations = fs::read_to_string(&capture).unwrap();
+    assert!(
+        invocations.contains("--base feature-a --head feature --title WIP: feature-a / feature-only commit --description Generated body."),
+        "{invocations}"
+    );
+    assert_eq!(
+        git_output(&bare, ["rev-parse", "refs/heads/feature"]),
+        git_output(&repo.linked, ["rev-parse", "HEAD"])
     );
 }
 
