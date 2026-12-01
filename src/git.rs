@@ -751,7 +751,7 @@ impl<'cwd> RepositoryObservation<'cwd> {
     /// # Errors
     ///
     /// Returns an error when Git cannot list untracked files or evaluate ignore rules.
-    pub(crate) fn included_ignored_files(self, include_file: &Path) -> Result<Vec<PathBuf>> {
+    pub(crate) fn included_ignored_files(self, include_file: &Path) -> Result<Vec<IncludedPath>> {
         included_ignored_files(self.cwd, include_file)
     }
 
@@ -1847,7 +1847,42 @@ fn would_be_ignored(cwd: &Path, path: &Path) -> Result<bool> {
     check_ignored(cwd, path, true)
 }
 
-fn included_ignored_files(cwd: &Path, include_file: &Path) -> Result<Vec<PathBuf>> {
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct IncludedPath {
+    pub(crate) path: PathBuf,
+    pub(crate) directory: bool,
+}
+
+fn included_candidates<'a>(cwd: &Path, listing: &'a [u8]) -> Vec<(&'a [u8], bool)> {
+    let candidates: Vec<(&[u8], bool)> = listing
+        .split(|byte| *byte == 0)
+        .filter(|entry| !entry.is_empty())
+        .filter_map(|entry| {
+            let directory = entry.ends_with(b"/");
+            let path = entry.strip_suffix(b"/").unwrap_or(entry);
+            let contains_git = directory && cwd.join(OsStr::from_bytes(path)).join(".git").exists();
+            (path != b".git" && !path.ends_with(b"/.git") && !contains_git)
+                .then_some((path, directory))
+        })
+        .collect();
+    let roots: Vec<Vec<u8>> = candidates
+        .iter()
+        .filter(|(_, directory)| *directory)
+        .map(|(path, _)| path.to_vec())
+        .collect();
+    candidates
+        .into_iter()
+        .filter(|(path, directory)| {
+            !roots.iter().any(|root| {
+                path.starts_with(root)
+                    && path.get(root.len()) == Some(&b'/')
+                    && (*directory || root.as_slice() != *path)
+            })
+        })
+        .collect()
+}
+
+fn included_ignored_files(cwd: &Path, include_file: &Path) -> Result<Vec<IncludedPath>> {
     let listing = GitProcess::new(
         cwd,
         [
@@ -1855,6 +1890,7 @@ fn included_ignored_files(cwd: &Path, include_file: &Path) -> Result<Vec<PathBuf
             OsStr::new("-z"),
             OsStr::new("--others"),
             OsStr::new("--ignored"),
+            OsStr::new("--directory"),
             OsStr::new("--exclude-from"),
             include_file.as_os_str(),
         ],
@@ -1862,19 +1898,22 @@ fn included_ignored_files(cwd: &Path, include_file: &Path) -> Result<Vec<PathBuf
     .captured()
     .context("failed to list files selected by the include file")?;
     ensure_success(&listing, "git ls-files")?;
-    // Nested repositories are reported as a directory entry; only files copy.
-    let candidates: Vec<&[u8]> = listing
-        .stdout
-        .split(|byte| *byte == 0)
-        .filter(|entry| !entry.is_empty() && !entry.ends_with(b"/"))
-        .collect();
+    let candidates = included_candidates(cwd, &listing.stdout);
     if candidates.is_empty() {
         return Ok(Vec::new());
     }
     let mut input = Vec::new();
-    for candidate in &candidates {
+    for (candidate, directory) in &candidates {
         input.extend_from_slice(candidate);
         input.push(0);
+        if *directory {
+            for child in ignored_directory_files(&cwd.join(OsStr::from_bytes(candidate)))? {
+                input.extend_from_slice(candidate);
+                input.push(b'/');
+                input.extend_from_slice(&child);
+                input.push(0);
+            }
+        }
     }
     let output = GitProcess::new(cwd, ["check-ignore", "-z", "--stdin"]).piped(
         input,
@@ -1887,15 +1926,57 @@ fn included_ignored_files(cwd: &Path, include_file: &Path) -> Result<Vec<PathBuf
         },
     )?;
     match output.status.code() {
-        Some(0) => Ok(output
-            .stdout
-            .split(|byte| *byte == 0)
-            .filter(|entry| !entry.is_empty())
-            .map(|entry| PathBuf::from(OsString::from_vec(entry.to_vec())))
-            .collect()),
+        Some(0) => {
+            let ignored: BTreeSet<Vec<u8>> = output
+                .stdout
+                .split(|byte| *byte == 0)
+                .filter(|entry| !entry.is_empty())
+                .map(<[u8]>::to_vec)
+                .collect();
+            Ok(candidates
+                .into_iter()
+                .filter(|(path, directory)| {
+                    if *directory {
+                        let mut prefix = path.to_vec();
+                        prefix.push(b'/');
+                        ignored.iter().any(|ignored| ignored.starts_with(&prefix))
+                    } else {
+                        ignored.contains(*path)
+                    }
+                })
+                .map(|(path, directory)| IncludedPath {
+                    path: PathBuf::from(OsString::from_vec(path.to_vec())),
+                    directory,
+                })
+                .collect())
+        }
         Some(1) => Ok(Vec::new()),
         _ => bail!("git check-ignore failed: {}", stderr_detail(&output)),
     }
+}
+
+fn ignored_directory_files(directory: &Path) -> Result<Vec<Vec<u8>>> {
+    let mut files = Vec::new();
+    let mut pending = vec![directory.to_path_buf()];
+    while let Some(path) = pending.pop() {
+        for entry in fs::read_dir(path)? {
+            let entry = entry?;
+            let path = entry.path();
+            let metadata = fs::symlink_metadata(&path)?;
+            if metadata.is_dir() {
+                pending.push(path);
+            } else {
+                files.push(
+                    path.strip_prefix(directory)
+                        .expect("walk stays below directory")
+                        .as_os_str()
+                        .as_bytes()
+                        .to_vec(),
+                );
+            }
+        }
+    }
+    Ok(files)
 }
 
 fn check_ignored(cwd: &Path, path: &Path, no_index: bool) -> Result<bool> {

@@ -1459,22 +1459,22 @@ pub(crate) fn execute_prepared(
         let progress = ui::TimedProgress::start(true, "Creating worktree...").ok();
         let mut observations = setup::Observations::captured();
         let outcome = execute_planned(&repository, &plan, &input, &mut observations);
-        drop(observations.finish());
+        let skipped = skipped_paths(&outcome.effects);
         if let Some(progress) = progress {
             if outcome.result.is_err() {
                 let _ = progress.fail("Failed to create worktree");
             } else {
-                let message = match copied_count(&outcome.effects) {
-                    Some(0) | None => "Created worktree".to_owned(),
-                    Some(count) => format!(
-                        "Created worktree and copied {count} {} from {}",
-                        if count == 1 { "file" } else { "files" },
-                        include::FILE_NAME
-                    ),
-                };
+                let message = completion_message(&outcome.effects);
                 let _ = progress.complete(&message, ui::Completion::Outro);
             }
         }
+        if !skipped.is_empty() {
+            let _ = ui::info(format!(
+                "Skipped cloning {} (unsupported)",
+                skipped.join(", ")
+            ));
+        }
+        drop(observations.finish());
         return outcome;
     }
     let mut observations = if delivery == Delivery::Human {
@@ -1488,6 +1488,66 @@ pub(crate) fn execute_prepared(
         let _ = ui::finish("Post-create setup complete");
     }
     outcome
+}
+
+fn completion_message(effects: &[Effect]) -> String {
+    use std::fmt::Write;
+    let mut message = String::from("Created worktree");
+    if let Some(count) = copied_count(effects).filter(|count| *count > 0) {
+        let _ = write!(
+            message,
+            " and copied {count} {} from {}",
+            if count == 1 { "file" } else { "files" },
+            include::FILE_NAME
+        );
+    }
+    let cloned = cloned_paths(effects);
+    if !cloned.is_empty() {
+        let _ = write!(message, "; cloned {}", cloned.join(", "));
+    }
+    message
+}
+
+fn effect_details(effects: &[Effect]) -> Option<&serde_json::Value> {
+    effects
+        .iter()
+        .find(|effect| effect.action == "copy_included_files")
+        .and_then(|effect| effect.details.as_ref())
+}
+
+fn byte_path_display(value: &serde_json::Value) -> &str {
+    value
+        .get("value")
+        .or_else(|| value.get("display"))
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("<non-UTF-8 path>")
+}
+
+fn cloned_paths(effects: &[Effect]) -> Vec<String> {
+    effect_details(effects)
+        .and_then(|details| details.get("cloned"))
+        .and_then(serde_json::Value::as_array)
+        .map(|paths| {
+            paths
+                .iter()
+                .map(|path| byte_path_display(path).to_owned())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn skipped_paths(effects: &[Effect]) -> Vec<String> {
+    effect_details(effects)
+        .and_then(|details| details.get("skipped"))
+        .and_then(serde_json::Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| item.get("path"))
+                .map(|path| byte_path_display(path).to_owned())
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 fn copied_count(effects: &[Effect]) -> Option<u64> {
@@ -2491,17 +2551,42 @@ fn execute(
             .parent()
             .expect("the include file lives in its source worktree");
         match include::copy(source, &plan.destination, include_file) {
-            Ok(copied) => {
+            Ok(report) => {
                 effects[index].completed = true;
                 if let Some(details) = effects[index]
                     .details
                     .as_mut()
                     .and_then(serde_json::Value::as_object_mut)
                 {
-                    details.insert("copied".into(), json!(copied));
+                    details.insert("copied".into(), json!(report.copied));
+                    details.insert(
+                        "cloned".into(),
+                        json!(
+                            report
+                                .cloned
+                                .iter()
+                                .map(|path| crate::protocol::BytePath::path(path))
+                                .collect::<Vec<_>>()
+                        ),
+                    );
+                    details.insert("skipped".into(), json!(report.skipped));
                 }
-                if copied > 0 {
-                    observations.emit(setup::Observation::IncludedFilesCopied(copied));
+                if report.copied > 0 {
+                    observations.emit(setup::Observation::IncludedFilesCopied(report.copied));
+                }
+                if !report.cloned.is_empty() {
+                    observations.emit(setup::Observation::IncludedDirectoriesCloned(
+                        report.cloned.clone(),
+                    ));
+                }
+                if !report.skipped.is_empty() {
+                    observations.emit(setup::Observation::IncludedDirectoriesSkipped(
+                        report
+                            .skipped
+                            .iter()
+                            .map(|item| item.path.display().to_owned())
+                            .collect(),
+                    ));
                 }
             }
             Err(error) => {
@@ -2644,7 +2729,7 @@ fn planned_effects(plan: &Plan) -> Vec<Effect> {
             action: "copy_included_files".into(),
             attempted: false,
             completed: false,
-            details: Some(json!({"include_file":crate::protocol::BytePath::path(include_file)})),
+            details: Some(json!({"include_file":crate::protocol::BytePath::path(include_file),"copied":null,"cloned":null,"skipped":null})),
         });
     }
     effects

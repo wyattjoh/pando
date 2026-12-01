@@ -10295,6 +10295,7 @@ fn seed_worktreeinclude(worktree: &Path) {
 #[test]
 fn create_copies_ignored_files_selected_by_worktreeinclude() {
     let repo = Repository::new();
+    let supports_clone = volume_supports_clone(repo.temp.path());
     seed_worktreeinclude(&repo.main);
     let root = repo.temp.path().join("created");
     let xdg = config_home_with_root(&root);
@@ -10313,17 +10314,23 @@ fn create_copies_ignored_files_selected_by_worktreeinclude() {
     );
     let stderr = String::from_utf8(output.stderr).unwrap();
     assert!(
-        stderr.contains("copied 2 files from .worktreeinclude"),
+        stderr.contains("copied 1 file from .worktreeinclude"),
         "{stderr}"
     );
     assert_eq!(
         fs::read_to_string(destination.join(".env.local")).unwrap(),
         "TOKEN=abc\n"
     );
-    assert_eq!(
-        fs::read_to_string(destination.join("config/local.yaml")).unwrap(),
-        "debug: true\n"
-    );
+    if supports_clone {
+        assert!(stderr.contains("cloned config"), "{stderr}");
+        assert_eq!(
+            fs::read_to_string(destination.join("config/local.yaml")).unwrap(),
+            "debug: true\n"
+        );
+    } else {
+        assert!(!destination.join("config/local.yaml").exists());
+        assert!(stderr.contains("Skipped cloning config"), "{stderr}");
+    }
     assert!(!destination.join("secret.key").exists());
     assert!(!destination.join("not-ignored.txt").exists());
 }
@@ -10400,6 +10407,7 @@ fn create_skips_worktreeinclude_when_configuration_disables_it() {
 #[test]
 fn json_create_reports_the_copy_included_files_effect() {
     let repo = Repository::new();
+    let supports_clone = volume_supports_clone(repo.temp.path());
     seed_worktreeinclude(&repo.main);
     let root = repo.temp.path().join("created");
     let xdg = config_home_with_root(&root);
@@ -10414,6 +10422,8 @@ fn json_create_reports_the_copy_included_files_effect() {
     assert_eq!(value["effects"][2]["action"], "copy_included_files");
     assert_eq!(value["effects"][2]["attempted"], false);
     assert!(value["effects"][2]["details"]["copied"].is_null());
+    assert!(value["effects"][2]["details"]["cloned"].is_null());
+    assert!(value["effects"][2]["details"]["skipped"].is_null());
     assert!(!root.exists());
 
     let execute = create_command(&repo, &xdg, &["create", "topic/json", "--output", "json"]);
@@ -10421,8 +10431,204 @@ fn json_create_reports_the_copy_included_files_effect() {
     let value = assert_json_pure(&execute);
     assert_eq!(value["effects"][2]["action"], "copy_included_files");
     assert_eq!(value["effects"][2]["completed"], true);
-    assert_eq!(value["effects"][2]["details"]["copied"], 2);
+    assert_eq!(value["effects"][2]["details"]["copied"], 1);
+    if supports_clone {
+        assert!(
+            value["effects"][2]["details"]["cloned"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|path| path["value"] == "config")
+        );
+        assert_eq!(
+            value["effects"][2]["details"]["skipped"],
+            serde_json::json!([])
+        );
+    } else {
+        assert_eq!(
+            value["effects"][2]["details"]["cloned"],
+            serde_json::json!([])
+        );
+        assert_eq!(
+            value["effects"][2]["details"]["skipped"][0]["path"]["value"],
+            "config"
+        );
+    }
     assert!(root.join("topic/json/.env.local").exists());
+}
+
+#[cfg(target_os = "macos")]
+fn volume_supports_clone(root: &Path) -> bool {
+    use std::{ffi::CString, os::unix::ffi::OsStrExt};
+    unsafe extern "C" {
+        fn clonefile(src: *const i8, dst: *const i8, flags: u32) -> i32;
+    }
+    let source = root.join("clone-probe-source");
+    let destination = root.join("clone-probe-destination");
+    fs::create_dir(&source).unwrap();
+    fs::write(source.join("marker"), "probe").unwrap();
+    let source_c = CString::new(source.as_os_str().as_bytes()).unwrap();
+    let destination_c = CString::new(destination.as_os_str().as_bytes()).unwrap();
+    // SAFETY: the probe paths are NUL-terminated and remain alive for the call.
+    let supported = unsafe { clonefile(source_c.as_ptr(), destination_c.as_ptr(), 0) } == 0;
+    let _ = fs::remove_dir_all(source);
+    let _ = fs::remove_dir_all(destination);
+    supported
+}
+
+#[cfg(not(target_os = "macos"))]
+fn volume_supports_clone(_root: &Path) -> bool {
+    false
+}
+
+fn assert_no_clone_staging(path: &Path) {
+    let Ok(entries) = fs::read_dir(path) else {
+        return;
+    };
+    for entry in entries.map(|entry| entry.unwrap()) {
+        let entry_path = entry.path();
+        assert!(
+            !entry
+                .file_name()
+                .to_string_lossy()
+                .contains(".pando-clone-")
+        );
+        if entry.file_type().unwrap().is_dir() {
+            assert_no_clone_staging(&entry_path);
+        }
+    }
+}
+
+#[test]
+fn json_create_reports_wholly_ignored_directory_clone_or_skip() {
+    let repo = Repository::new();
+    let supports_clone = volume_supports_clone(repo.temp.path());
+    seed_worktreeinclude(&repo.main);
+    fs::write(
+        repo.main.join(".gitignore"),
+        ".env*\nconfig/local.yaml\nsecret.key\n/created/\npackages/\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.main.join(".worktreeinclude"),
+        ".env*\nconfig/local.yaml\npackages/\n",
+    )
+    .unwrap();
+    let directory = repo.main.join("packages/a/node_modules");
+    fs::create_dir_all(&directory).unwrap();
+    fs::write(directory.join("marker"), "payload").unwrap();
+    fs::set_permissions(directory.join("marker"), fs::Permissions::from_mode(0o751)).unwrap();
+    let root = repo.temp.path().join("created");
+    let xdg = config_home_with_root(&root);
+    let output = create_command(
+        &repo,
+        &xdg,
+        &["create", "topic/directory", "--output", "json"],
+    );
+    assert!(
+        output.status.success(),
+        "stdout: {} stderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let value = assert_json_pure(&output);
+    let details = &value["effects"][2]["details"];
+    if supports_clone {
+        let source = directory.join("marker");
+        let target = root.join("topic/directory/packages/a/node_modules/marker");
+        assert_eq!(
+            fs::read_to_string(&target)
+                .unwrap_or_else(|error| panic!("missing clone: {error}; details={details}")),
+            "payload"
+        );
+        let source_metadata = fs::metadata(&source).unwrap();
+        let target_metadata = fs::metadata(&target).unwrap();
+        assert_eq!(
+            source_metadata.permissions().mode(),
+            target_metadata.permissions().mode()
+        );
+        assert_eq!(
+            source_metadata.modified().unwrap(),
+            target_metadata.modified().unwrap()
+        );
+        assert!(
+            details["cloned"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|path| path["value"] == "packages")
+        );
+    } else {
+        assert!(
+            !root
+                .join("topic/directory/packages/a/node_modules")
+                .exists()
+        );
+        assert_eq!(details["skipped"][0]["reason"], "clone_unsupported");
+        assert!(
+            details["skipped"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|item| item["path"]["value"] == "packages")
+        );
+    }
+    assert!(details["cloned"].is_array());
+    assert!(details["skipped"].is_array());
+    assert_no_clone_staging(&root.join("topic/directory"));
+}
+
+#[test]
+fn json_switch_reports_wholly_ignored_directory_clone_or_skip() {
+    let repo = Repository::new();
+    let supports_clone = volume_supports_clone(repo.temp.path());
+    seed_worktreeinclude(&repo.main);
+    fs::write(
+        repo.main.join(".gitignore"),
+        ".env*\nconfig/local.yaml\nsecret.key\n/created/\npackages/\n",
+    )
+    .unwrap();
+    fs::write(repo.main.join(".worktreeinclude"), "packages/\n").unwrap();
+    let source = repo.main.join("packages/a/node_modules");
+    fs::create_dir_all(&source).unwrap();
+    fs::write(source.join("marker"), "payload").unwrap();
+    git(&repo.main, ["branch", "topic/switch-clone"]);
+    let root = repo.temp.path().join("created");
+    let xdg = config_home_with_root(&root);
+    let output = Command::cargo_bin("pando")
+        .unwrap()
+        .args(["switch", "topic/switch-clone", "--output", "json"])
+        .current_dir(&repo.main)
+        .env("XDG_CONFIG_HOME", xdg.path())
+        .env("HOME", repo.temp.path())
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    let value = assert_json_pure(&output);
+    let effect = value["effects"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|effect| effect["action"] == "copy_included_files")
+        .unwrap();
+    if supports_clone {
+        assert_eq!(
+            fs::read_to_string(root.join("topic/switch-clone/packages/a/node_modules/marker"))
+                .unwrap(),
+            "payload"
+        );
+        assert!(effect["details"]["cloned"].is_array());
+    } else {
+        assert!(!root.join("topic/switch-clone/packages").exists());
+        assert_eq!(
+            effect["details"]["skipped"][0]["reason"],
+            "clone_unsupported"
+        );
+    }
 }
 
 #[test]

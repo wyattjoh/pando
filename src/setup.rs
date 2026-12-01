@@ -33,10 +33,12 @@ pub(crate) struct SetupTarget<'a> {
 }
 
 /// Non-authoritative setup observations available to terminal and captured adapters.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum Observation {
     WorktreeCreated,
     IncludedFilesCopied(usize),
+    IncludedDirectoriesCloned(Vec<PathBuf>),
+    IncludedDirectoriesSkipped(Vec<String>),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -74,12 +76,25 @@ impl Observations {
 
     pub(crate) fn emit(&mut self, observation: Observation) {
         if self.is_human() {
-            let _ = match observation {
+            let _ = match &observation {
                 Observation::WorktreeCreated => ui::step("Created worktree"),
                 Observation::IncludedFilesCopied(count) => ui::step(format!(
                     "Copied {count} {} from {}",
-                    if count == 1 { "file" } else { "files" },
+                    if *count == 1 { "file" } else { "files" },
                     crate::include::FILE_NAME
+                )),
+                Observation::IncludedDirectoriesCloned(paths) => ui::step(format!(
+                    "Cloned {} from {}",
+                    paths
+                        .iter()
+                        .map(|path| path.display().to_string())
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                    crate::include::FILE_NAME
+                )),
+                Observation::IncludedDirectoriesSkipped(paths) => ui::info(format!(
+                    "Skipped cloning {} (unsupported)",
+                    paths.join(", ")
                 )),
             };
         }
@@ -566,7 +581,7 @@ mod tests {
         let events = delivered.finish();
         let mut replayed = Observations::captured();
         for event in &events {
-            replayed.emit(*event);
+            replayed.emit(event.clone());
         }
         assert_eq!(replayed.finish(), events);
         drop(inspect_incomplete(&lifecycle)?);

@@ -165,7 +165,7 @@ The copy runs after the worktree is created and before post-create hooks, so
 hooks such as `npm install` see the copied files. Files that already exist in
 the new worktree are never overwritten, and symbolic links are recreated
 rather than followed. Copying is not hook execution and needs no trust
-approval. Without a `.worktreeinclude` nothing happens.
+approval. Without a `.worktreeinclude` nothing happens. Plain selected files are copied as before. A selected wholly ignored directory is cloned as a single copy-on-write unit on macOS when the destination volume supports cloning; otherwise it is skipped and reported as `clone_unsupported` (never byte-copied). Tracked-containing directories continue to be included file by file. Nested repositories are excluded.
 
 It is on by default. `worktrees.include: false` turns it off; the key is
 legal in all three layers and resolves local, then shared, then global:
