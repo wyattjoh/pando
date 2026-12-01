@@ -82,15 +82,15 @@ pub(crate) fn copy(
                 continue;
             }
             match clone_directory(&from, &to) {
-                Ok(true) => {
+                Ok(CloneResult::Cloned) => {
                     if from.join("pyvenv.cfg").is_file() || from.join("CMakeCache.txt").is_file() {
                         report.absolute_path_warnings.push(selection.path.clone());
                     }
                     report.cloned.push(selection.path);
                 }
-                Ok(false) => report.skipped.push(Skipped {
+                Ok(CloneResult::Skipped(reason)) => report.skipped.push(Skipped {
                     path: crate::protocol::BytePath::path(&selection.path),
-                    reason: "clone_unsupported",
+                    reason,
                 }),
                 Err(error) => {
                     return Err(error)
@@ -106,7 +106,12 @@ pub(crate) fn copy(
     Ok(report)
 }
 
-fn clone_directory(source: &Path, destination: &Path) -> Result<bool> {
+enum CloneResult {
+    Cloned,
+    Skipped(&'static str),
+}
+
+fn clone_directory(source: &Path, destination: &Path) -> Result<CloneResult> {
     clone_directory_with(source, destination, clonefile)
 }
 
@@ -114,7 +119,7 @@ fn clone_directory_with(
     source: &Path,
     destination: &Path,
     clone: impl FnOnce(&Path, &Path) -> io::Result<()>,
-) -> Result<bool> {
+) -> Result<CloneResult> {
     let parent = destination
         .parent()
         .context("clone destination has no parent")?;
@@ -128,26 +133,76 @@ fn clone_directory_with(
     }
     match clone(source, &staging) {
         Ok(()) => {
-            if let Err(error) = fs::rename(&staging, destination) {
+            if let Err(error) = publish_no_replace(&staging, destination) {
                 let _ = fs::remove_dir_all(&staging);
+                if error.kind() == io::ErrorKind::AlreadyExists {
+                    return Ok(CloneResult::Skipped("destination_exists"));
+                }
                 return Err(error).context(format!(
-                    "failed to rename clone staging {} into {}",
+                    "failed to publish clone staging {} into {}",
                     staging.display(),
                     destination.display()
                 ));
             }
-            Ok(true)
+            Ok(CloneResult::Cloned)
         }
-        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Err(error.into()),
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+            Ok(CloneResult::Skipped("destination_exists"))
+        }
         Err(error) if clone_unsupported(&error) => {
             let _ = fs::remove_dir_all(&staging);
-            Ok(false)
+            Ok(CloneResult::Skipped("clone_unsupported"))
         }
         Err(error) => {
             let _ = fs::remove_dir_all(&staging);
             Err(error.into())
         }
     }
+}
+
+#[cfg(target_os = "macos")]
+fn publish_no_replace(source: &Path, destination: &Path) -> io::Result<()> {
+    use std::{ffi::CString, os::unix::ffi::OsStrExt};
+    let source =
+        CString::new(source.as_os_str().as_bytes()).map_err(|_| io::ErrorKind::InvalidInput)?;
+    let destination = CString::new(destination.as_os_str().as_bytes())
+        .map_err(|_| io::ErrorKind::InvalidInput)?;
+    // RENAME_EXCL makes the directory publication atomic and refuses any existing path.
+    // SAFETY: both C strings remain alive for the duration of renamex_np.
+    if unsafe { libc::renamex_np(source.as_ptr(), destination.as_ptr(), libc::RENAME_EXCL) } == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn publish_no_replace(source: &Path, destination: &Path) -> io::Result<()> {
+    use std::{ffi::CString, os::unix::ffi::OsStrExt};
+    let source =
+        CString::new(source.as_os_str().as_bytes()).map_err(|_| io::ErrorKind::InvalidInput)?;
+    let destination = CString::new(destination.as_os_str().as_bytes())
+        .map_err(|_| io::ErrorKind::InvalidInput)?;
+    // SAFETY: both C strings remain alive for the duration of renameat2.
+    if unsafe {
+        libc::renameat2(
+            libc::AT_FDCWD,
+            source.as_ptr(),
+            libc::AT_FDCWD,
+            destination.as_ptr(),
+            libc::RENAME_NOREPLACE,
+        )
+    } == 0
+    {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn publish_no_replace(_source: &Path, _destination: &Path) -> io::Result<()> {
+    Err(io::Error::from(io::ErrorKind::Unsupported))
 }
 
 fn clone_staging_name(name: &std::ffi::OsStr) -> std::ffi::OsString {
@@ -291,15 +346,14 @@ mod tests {
         let destination = temp.path().join("new/directory");
         fs::create_dir_all(&source)?;
         fs::write(source.join("marker"), "data")?;
-        assert!(clone_directory_with(
-            &source,
-            &destination,
-            |source, staging| {
+        assert!(matches!(
+            clone_directory_with(&source, &destination, |source, staging| {
                 fs::create_dir(staging)?;
                 fs::copy(source.join("marker"), staging.join("marker"))?;
                 Ok(())
-            }
-        )?);
+            })?,
+            super::CloneResult::Cloned
+        ));
         assert_eq!(fs::read_to_string(destination.join("marker"))?, "data");
         assert_eq!(fs::read_dir(destination.parent().unwrap())?.count(), 1);
         Ok(())
@@ -312,14 +366,13 @@ mod tests {
         let source = temp.path().join("source");
         let destination = temp.path().join("new/directory");
         fs::create_dir_all(&source)?;
-        assert!(!clone_directory_with(
-            &source,
-            &destination,
-            |_source, staging| {
+        assert!(matches!(
+            clone_directory_with(&source, &destination, |_source, staging| {
                 fs::create_dir(staging)?;
                 Err(io::Error::from(io::ErrorKind::Unsupported))
-            }
-        )?);
+            })?,
+            super::CloneResult::Skipped("clone_unsupported")
+        ));
         assert!(!destination.exists());
         assert_eq!(fs::read_dir(destination.parent().unwrap())?.count(), 0);
         Ok(())
@@ -392,6 +445,29 @@ mod tests {
         );
         assert!(!destination.exists());
         assert_eq!(fs::read_dir(destination.parent().unwrap())?.count(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn clone_publication_never_replaces_a_concurrent_destination() -> anyhow::Result<()> {
+        use super::{CloneResult, clone_directory_with};
+        let temp = tempfile::tempdir()?;
+        let source = temp.path().join("source");
+        let destination = temp.path().join("new/directory");
+        fs::create_dir_all(&source)?;
+        assert!(matches!(
+            clone_directory_with(&source, &destination, |_, staging| {
+                fs::create_dir(staging)?;
+                fs::create_dir_all(&destination)?;
+                fs::write(destination.join("marker"), "concurrent")?;
+                Ok(())
+            })?,
+            CloneResult::Skipped("destination_exists")
+        ));
+        assert_eq!(
+            fs::read_to_string(destination.join("marker"))?,
+            "concurrent"
+        );
         Ok(())
     }
 
