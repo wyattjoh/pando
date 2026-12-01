@@ -585,6 +585,7 @@ dependencies = [
  "cliclack",
  "console",
  "fs2",
+ "libc",
  "minijinja",
  "nix",
  "predicates",

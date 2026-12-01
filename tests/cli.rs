@@ -8183,9 +8183,10 @@ fn run_resized_pty_command(
                     if bytes
                         .windows("Choose a worktree".len())
                         .any(|window| window == b"Choose a worktree")
-                        && let Some(sender) = ready_sender.take()
                     {
-                        sender.send(()).unwrap();
+                        if let Some(sender) = ready_sender.take() {
+                            sender.send(()).unwrap();
+                        }
                     }
                 }
             }
@@ -8328,9 +8329,10 @@ fn commit_streams_and_clears_successful_pre_commit_hook_output() {
                     if bytes
                         .windows("pre-commit stderr".len())
                         .any(|window| window == b"pre-commit stderr")
-                        && let Some(sender) = started_sender.take()
                     {
-                        sender.send(()).unwrap();
+                        if let Some(sender) = started_sender.take() {
+                            sender.send(()).unwrap();
+                        }
                     }
                 }
             }

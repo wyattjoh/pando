@@ -167,7 +167,7 @@ fn clonefile(source: &Path, destination: &Path) -> io::Result<()> {
 
 #[cfg(target_os = "linux")]
 fn clone_linux_tree(source: &Path, destination: &Path) -> io::Result<()> {
-    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
     let metadata = fs::symlink_metadata(source)?;
     if metadata.file_type().is_symlink() {
@@ -198,7 +198,7 @@ fn clone_linux_tree(source: &Path, destination: &Path) -> io::Result<()> {
         .open(destination)?;
     // FICLONE: the kernel rejects unsupported filesystems; never fall back to a byte copy.
     // SAFETY: both descriptors are valid for the duration of the ioctl call.
-    if unsafe { nix::libc::ioctl(output.as_raw_fd(), 0x4004_9409_u64, input.as_raw_fd()) } < 0 {
+    if unsafe { libc::ioctl(output.as_raw_fd(), 0x4004_9409_u64, input.as_raw_fd()) } < 0 {
         return Err(io::Error::last_os_error());
     }
     fs::set_permissions(destination, fs::Permissions::from_mode(metadata.mode()))?;
@@ -299,7 +299,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn linux_reflink_walk_preserves_tree_metadata_and_symlinks() -> anyhow::Result<()> {
-        use super::clonefile;
+        use super::{clone_directory_with, clonefile};
         use std::{
             os::unix::fs::{PermissionsExt, symlink},
             path::PathBuf,
@@ -317,8 +317,8 @@ mod tests {
         fs::File::open(&file)?.set_times(fs::FileTimes::new().set_modified(modified))?;
         symlink("../outside", source.join("nested/link"))?;
 
-        match clonefile(&source, &destination) {
-            Ok(()) => {
+        match clone_directory_with(&source, &destination, clonefile)? {
+            true => {
                 assert_eq!(fs::read(destination.join("nested/file"))?, b"contents");
                 assert_eq!(
                     fs::metadata(destination.join("nested/file"))?
@@ -336,8 +336,10 @@ mod tests {
                     PathBuf::from("../outside")
                 );
             }
-            Err(error) if super::clone_unsupported(&error) => assert!(!destination.exists()),
-            Err(error) => return Err(error.into()),
+            false => {
+                assert!(!destination.exists());
+                assert_eq!(fs::read_dir(temp.path())?.count(), 1);
+            }
         }
         Ok(())
     }
