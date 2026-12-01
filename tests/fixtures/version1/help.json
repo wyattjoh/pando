@@ -2822,6 +2822,7 @@
         "merge.target_unavailable",
         "merge.invalid_target",
         "merge.parent_unavailable",
+        "merge.parent_tip_diverged",
         "merge.dirty",
         "merge.not_fast_forwardable",
         "merge.squash_generator_missing",

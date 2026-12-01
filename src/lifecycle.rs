@@ -47,6 +47,9 @@ pub struct MergeContext {
     pub target_branch: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub parent_branch: Option<String>,
+    /// Commit excluded from replay by a planned or journaled restack.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rebase_upstream: Option<String>,
     pub phase: MergePhase,
     pub policy: MergePolicy,
     pub source_commit: String,
@@ -65,8 +68,8 @@ pub struct MergeContext {
     pub rebase_active: bool,
     /// The topic will be collapsed into one generated-message commit.
     pub squashes: bool,
-    /// Commits between the target and the topic's `HEAD` at plan time. When a
-    /// rebase is still pending this previews what the squash would collapse.
+    /// Commits between the topic's `HEAD` and the target (or the pinned restack
+    /// upstream before a restack). This previews what the squash would collapse.
     pub squash_commits: usize,
     pub squash_generator_configured: bool,
     pub squash_generator_trusted: bool,
@@ -327,6 +330,7 @@ pub const MERGE_ERRORS: &[&str] = &[
     "merge.target_unavailable",
     "merge.invalid_target",
     "merge.parent_unavailable",
+    "merge.parent_tip_diverged",
     "merge.dirty",
     "merge.not_fast_forwardable",
     "merge.squash_generator_missing",
@@ -380,6 +384,7 @@ pub enum PreflightFailureKind {
     TargetUnavailable,
     InvalidTarget,
     ParentUnavailable,
+    ParentTipDiverged,
     Blocked,
 }
 #[derive(Debug)]
@@ -425,6 +430,7 @@ pub fn merge_preflight_outcome(error: &PreflightFailure) -> MergeOutcome {
         PreflightFailureKind::TargetUnavailable => "merge.target_unavailable",
         PreflightFailureKind::InvalidTarget => "merge.invalid_target",
         PreflightFailureKind::ParentUnavailable => "merge.parent_unavailable",
+        PreflightFailureKind::ParentTipDiverged => "merge.parent_tip_diverged",
         _ => "merge.blocked",
     };
     MergeOutcome {
@@ -877,6 +883,43 @@ fn merge_trust_recovery(
     }
 }
 
+fn recorded_tip_in_topic(history: HistoryObservation<'_>, tip: &str, topic: &str) -> Result<bool> {
+    match history.is_ancestor(tip, topic) {
+        // An object pruned after a history rewrite cannot be an ancestor either.
+        Err(_) if history.find_commit(tip)?.is_none() => Ok(false),
+        result => result,
+    }
+}
+
+/// Picks a replay boundary only when dropping the parent's history is safe.
+fn plan_restack_upstream(
+    history: HistoryObservation<'_>,
+    snapshot: &Snapshot<'_>,
+    source: &str,
+    source_commit: &str,
+    target: &str,
+    target_commit: &str,
+) -> PreflightResult<Option<String>> {
+    let Some(tip) = snapshot
+        .parent_record(source)
+        .filter(|record| record.branch == target)
+        .and_then(|record| record.tip.as_deref())
+    else {
+        return Ok(None);
+    };
+    if !recorded_tip_in_topic(history, tip, source_commit)? {
+        let [_, parent_key] = git::branch_parent_config_keys(source);
+        return Err(preflight(
+            PreflightFailureKind::ParentTipDiverged,
+            format!(
+                "recorded parent tip {tip} is not an ancestor of {source:?}; rebase the topic manually, correct its parent record, or unset it with git config --local --unset-all {}",
+                protocol::shell_quote(&parent_key),
+            ),
+        ));
+    }
+    Ok((!history.is_ancestor(tip, target_commit)?).then(|| tip.to_owned()))
+}
+
 /// Performs all lifecycle checks without changing Git, trust, hooks, or the journal.
 ///
 /// # Errors
@@ -901,7 +944,8 @@ fn plan_merge(
         .then(|| merge_lease(&repository.common_dir, &identity))
         .transpose()?;
     let journal = read_journal(&repository.common_dir, &identity)?;
-    let rebase_active = LifecycleMutation::new(&repository.current().path).rebase_in_progress()?;
+    let mutation = LifecycleMutation::new(&repository.current().path);
+    let rebase_active = mutation.rebase_in_progress()?;
     if rebase_active && journal.is_none() {
         return Err(preflight(
             PreflightFailureKind::LifecycleActive,
@@ -1062,14 +1106,65 @@ fn plan_merge(
             &target_worktree,
         )?;
     }
-    let needs_rebase =
-        !cleanup_pending && !rebase_active && !current_history.is_ancestor(&target, &source)?;
+    let rebase_upstream = match &journal {
+        Some(state) => state.rebase_upstream.clone(),
+        None => plan_restack_upstream(
+            current_history,
+            &snapshot,
+            &source,
+            &source_commit,
+            &target,
+            &target_commit,
+        )?,
+    };
+    // A parent rewind can require a restack even when the target is already
+    // an ancestor of the original topic. A changed tip is only eligible for
+    // recovery if it contains the target but not the old parent history.
+    let restack_pending = rebase_upstream.is_some()
+        && journal.as_ref().is_none_or(|state| {
+            state.pre_rebase_source_tip.as_deref() == Some(source_commit.as_str())
+        });
+    let needs_rebase = !cleanup_pending
+        && !rebase_active
+        && (restack_pending || !current_history.is_ancestor(&target_commit, &source_commit)?);
+    if let (Some(state), Some(upstream)) = (&journal, rebase_upstream.as_deref()) {
+        if rebase_active {
+            let matches_plan = state
+                .pre_rebase_source_tip
+                .as_deref()
+                .map(|original_tip| mutation.rebase_matches(original_tip, &target_commit))
+                .transpose()?
+                .unwrap_or(false);
+            if !matches_plan {
+                return Err(preflight(
+                    PreflightFailureKind::StalePlan,
+                    "the in-progress restack no longer matches the journaled topic or the current target; restore the original target or reconcile the rebase before retrying",
+                ));
+            }
+        } else if !cleanup_pending
+            && !restack_pending
+            && (needs_rebase
+                || (state.validated_source.is_none()
+                    && recorded_tip_in_topic(current_history, upstream, &source_commit)?))
+        {
+            return Err(preflight(
+                PreflightFailureKind::StalePlan,
+                "the topic changed since the restack was planned and does not match the expected history; reconcile the restack before retrying",
+            ));
+        }
+    }
     if needs_rebase && policy.no_rebase {
         return Err(preflight(
             PreflightFailureKind::NotFastForwardable,
-            format!(
-                "the topic is not fast-forwardable onto {target:?}; rerun without --no-rebase to rebase it"
-            ),
+            if restack_pending {
+                format!(
+                    "the topic needs to be restacked onto its rewritten parent {target:?}; rerun without --no-rebase"
+                )
+            } else {
+                format!(
+                    "the topic is not fast-forwardable onto {target:?}; rerun without --no-rebase to rebase it"
+                )
+            },
         ));
     }
     // Squashing is off the table once the branch has already been collapsed,
@@ -1083,6 +1178,7 @@ fn plan_merge(
         repository: &repository,
         config: &config,
         target: &target,
+        preview_upstream: rebase_upstream.as_deref().filter(|_| restack_pending),
         enabled: squash_enabled,
         final_history: !rebase_active,
         include_staged: matches!(changes, journaled_merge::ChangePolicy::IncludeAll),
@@ -1125,6 +1221,7 @@ fn plan_merge(
         source_branch: source,
         target_branch: target,
         parent_branch,
+        rebase_upstream,
         phase,
         policy,
         source_commit,
@@ -2407,6 +2504,9 @@ pub fn merge_dry_run(input: &MergeInput) -> Result<()> {
     if let Some(description) = context.target_description() {
         ui::info(description)?;
     }
+    if let Some(upstream) = &context.rebase_upstream {
+        ui::info(format!("Restack upstream: {upstream}"))?;
+    }
     if context.squashes {
         ui::info(if context.squash_commits == 0 {
             format!(
@@ -2607,6 +2707,7 @@ fn revalidate_post_rebase_squash(
         repository: &plan.repository,
         config: &plan.config,
         target,
+        preview_upstream: None,
         enabled: true,
         final_history: true,
         include_staged: matches!(changes, journaled_merge::ChangePolicy::IncludeAll),
@@ -2689,7 +2790,10 @@ fn run_rebase_step(
             &format!("Rebased onto {}", state.target_branch),
             &format!("Failed to rebase onto {}", state.target_branch),
             |output| {
-                if matches!(changes, journaled_merge::ChangePolicy::IncludeAll) {
+                let autostash = matches!(changes, journaled_merge::ChangePolicy::IncludeAll);
+                if let Some(upstream) = &state.rebase_upstream {
+                    mutation.restack(&plan.context.target_commit, upstream, autostash, output)
+                } else if autostash {
                     mutation.rebase_onto_autostash(&state.target_branch, output)
                 } else {
                     mutation.rebase_onto(&state.target_branch, output)
@@ -3121,7 +3225,7 @@ fn execute_merge(
             target_branch: plan.context.target_branch.clone(),
             into: input.into.clone(),
             target_source: Some(plan.context.target_source),
-            rebase_upstream: None,
+            rebase_upstream: plan.context.rebase_upstream.clone(),
             pre_rebase_source_tip: Some(plan.context.source_commit.clone()),
             no_rebase: plan.context.policy.no_rebase,
             no_remove: plan.context.policy.no_remove,

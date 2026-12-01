@@ -52,6 +52,8 @@ pub(crate) struct AssessRequest<'a> {
     pub(crate) repository: &'a Repository,
     pub(crate) config: &'a EffectiveConfig,
     pub(crate) target: &'a str,
+    /// Exclude discarded parent history from the pre-rebase commit count.
+    pub(crate) preview_upstream: Option<&'a str>,
     pub(crate) enabled: bool,
     pub(crate) final_history: bool,
     pub(crate) include_staged: bool,
@@ -341,7 +343,7 @@ pub(crate) fn assess(request: AssessRequest<'_>) -> Result<Assessment> {
     }
     let history = HistoryObservation::new(&request.repository.current().path);
     let commit_count = if request.final_history {
-        history.count_from_head(request.target)?
+        history.count_from_head(request.preview_upstream.unwrap_or(request.target))?
     } else {
         0
     };

@@ -203,6 +203,28 @@ worktrees:
   target-branch: main
 ```
 
+### Restacking
+
+When the selected target is the recorded parent (including an explicit
+`--into` naming that parent), Pando checks the recorded parent tip:
+
+- If both branches still contain it, the ordinary rebase applies.
+- If only the topic contains it, Pando restacks with
+  `git rebase --onto <target> <recorded-tip>`, replaying only the topic's own
+  commits. `--yolo` autostashes local edits during that rebase.
+- If the topic does not contain it, `merge.parent_tip_diverged` refuses the
+  merge before changing refs, worktrees, or the journal. Rebase manually,
+  or correct or unset the record as directed by the error.
+
+Choosing a different target uses the ordinary rebase, preserving unlanded
+parent commits instead of dropping them. The human dry run names the restack
+upstream; JSON reports it as `context.rebase_upstream` when present. The
+pre-rebase squash count excludes the old parent commits. The journal pins
+this upstream for retries even if the parent record changes. Older V1 and V2
+journals keep the ordinary rebase.
+
+### Retry and recovery
+
 Crash-recoverable and safe to re-invoke: before its first Git mutation,
 `merge` records the topic worktree/branch, target branch, and initial
 rebase/squash/cleanup policy under Git's common state directory. A per-topic

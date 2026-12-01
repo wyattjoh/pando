@@ -301,8 +301,11 @@ pando merge --no-squash           # keep the topic's individual commits
 ```
 Without `--into`, `merge` uses a recorded parent before configuration or
 fallback. `merge.parent_unavailable` tells you how to override or unset a
-broken record. Use `--into <target>` if the parent was squash-merged on the
-forge; Pando does not detect that event.
+broken record. When merging into a rewritten parent, Pando restacks only the
+topic's own commits. See the [merge reference](references/commands/lifecycle.md#restacking)
+for the dry-run preview and recovery from `merge.parent_tip_diverged`.
+Use `--into <target>` if the parent was squash-merged on the forge; Pando does
+not detect that event.
 
 `merge` collapses the topic into one commit after any rebase and before the
 fast-forward, generating that commit's message. Human mode prints the message

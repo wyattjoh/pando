@@ -424,6 +424,22 @@ impl<'cwd> LifecycleMutation<'cwd> {
         self.run(&["rebase", "--autostash", target], "rebase", output)
     }
 
+    /// Replays only the topic history after its recorded parent tip.
+    pub(crate) fn restack(
+        self,
+        target: &str,
+        parent_tip: &str,
+        autostash: bool,
+        output: LifecycleOutput,
+    ) -> Result<String> {
+        let mut args = vec!["rebase"];
+        if autostash {
+            args.push("--autostash");
+        }
+        args.extend(["--onto", target, parent_tip]);
+        self.run(&args, "restack", output)
+    }
+
     pub(crate) fn continue_rebase(self, output: LifecycleOutput) -> Result<String> {
         self.run(&["rebase", "--continue"], "continue rebase", output)
     }
@@ -432,6 +448,22 @@ impl<'cwd> LifecycleMutation<'cwd> {
         let git_dir = worktree_identity(self.cwd)
             .with_context(|| format!("failed to inspect rebase state in {}", self.cwd.display()))?;
         Ok(git_dir.join("rebase-merge").exists() || git_dir.join("rebase-apply").exists())
+    }
+
+    /// Verifies the identities Git pinned when an in-progress rebase started.
+    pub(crate) fn rebase_matches(self, original_tip: &str, target_tip: &str) -> Result<bool> {
+        let git_dir = worktree_identity(self.cwd)?;
+        for backend in ["rebase-merge", "rebase-apply"] {
+            let state = git_dir.join(backend);
+            if !state.is_dir() {
+                continue;
+            }
+            return Ok(
+                fs::read_to_string(state.join("orig-head"))?.trim() == original_tip
+                    && fs::read_to_string(state.join("onto"))?.trim() == target_tip,
+            );
+        }
+        Ok(false)
     }
 
     pub(crate) fn stage_all(self) -> Result<()> {

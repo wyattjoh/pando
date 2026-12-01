@@ -144,7 +144,12 @@ impl<'repository> Snapshot<'repository> {
 
     /// Reports the parent name for diagnostics, even if an explicit target bypasses it.
     pub(crate) fn parent_branch(&self, topic: &str) -> Option<&str> {
-        self.parents.get(topic).map(|record| record.branch.as_str())
+        self.parent_record(topic)
+            .map(|record| record.branch.as_str())
+    }
+
+    pub(crate) fn parent_record(&self, topic: &str) -> Option<&git::BranchParent> {
+        self.parents.get(topic)
     }
 
     /// Selects a target name and reports where it came from, before command-specific validation.
