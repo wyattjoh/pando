@@ -805,6 +805,122 @@
         "create_worktree",
         "copy_included_files"
       ],
+      "effect_detail_schemas": {
+        "copy_included_files": {
+          "$defs": {
+            "BytePath": {
+              "oneOf": [
+                {
+                  "properties": {
+                    "encoding": {
+                      "const": "utf8",
+                      "type": "string"
+                    },
+                    "value": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "encoding",
+                    "value"
+                  ],
+                  "type": "object"
+                },
+                {
+                  "properties": {
+                    "display": {
+                      "type": "string"
+                    },
+                    "encoding": {
+                      "const": "base64",
+                      "type": "string"
+                    },
+                    "value": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "encoding",
+                    "display",
+                    "value"
+                  ],
+                  "type": "object"
+                }
+              ]
+            },
+            "SkipReason": {
+              "enum": [
+                "clone_unsupported",
+                "destination_exists",
+                "contains_worktree"
+              ],
+              "type": "string"
+            },
+            "Skipped": {
+              "properties": {
+                "path": {
+                  "$ref": "#/$defs/BytePath"
+                },
+                "reason": {
+                  "$ref": "#/$defs/SkipReason"
+                }
+              },
+              "required": [
+                "path",
+                "reason"
+              ],
+              "type": "object"
+            }
+          },
+          "$schema": "https://json-schema.org/draft/2020-12/schema",
+          "additionalProperties": false,
+          "properties": {
+            "absolute_path_warnings": {
+              "items": {
+                "$ref": "#/$defs/BytePath"
+              },
+              "type": [
+                "array",
+                "null"
+              ]
+            },
+            "cloned": {
+              "items": {
+                "$ref": "#/$defs/BytePath"
+              },
+              "type": [
+                "array",
+                "null"
+              ]
+            },
+            "copied": {
+              "format": "uint",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "include_file": {
+              "$ref": "#/$defs/BytePath"
+            },
+            "skipped": {
+              "items": {
+                "$ref": "#/$defs/Skipped"
+              },
+              "type": [
+                "array",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "include_file"
+          ],
+          "title": "EffectDetails",
+          "type": "object"
+        }
+      },
       "error_codes": [
         "json.invalid_request",
         "json.unsupported_schema_version",
@@ -1589,6 +1705,122 @@
         "set_branch_description",
         "copy_included_files"
       ],
+      "effect_detail_schemas": {
+        "copy_included_files": {
+          "$defs": {
+            "BytePath": {
+              "oneOf": [
+                {
+                  "properties": {
+                    "encoding": {
+                      "const": "utf8",
+                      "type": "string"
+                    },
+                    "value": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "encoding",
+                    "value"
+                  ],
+                  "type": "object"
+                },
+                {
+                  "properties": {
+                    "display": {
+                      "type": "string"
+                    },
+                    "encoding": {
+                      "const": "base64",
+                      "type": "string"
+                    },
+                    "value": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "encoding",
+                    "display",
+                    "value"
+                  ],
+                  "type": "object"
+                }
+              ]
+            },
+            "SkipReason": {
+              "enum": [
+                "clone_unsupported",
+                "destination_exists",
+                "contains_worktree"
+              ],
+              "type": "string"
+            },
+            "Skipped": {
+              "properties": {
+                "path": {
+                  "$ref": "#/$defs/BytePath"
+                },
+                "reason": {
+                  "$ref": "#/$defs/SkipReason"
+                }
+              },
+              "required": [
+                "path",
+                "reason"
+              ],
+              "type": "object"
+            }
+          },
+          "$schema": "https://json-schema.org/draft/2020-12/schema",
+          "additionalProperties": false,
+          "properties": {
+            "absolute_path_warnings": {
+              "items": {
+                "$ref": "#/$defs/BytePath"
+              },
+              "type": [
+                "array",
+                "null"
+              ]
+            },
+            "cloned": {
+              "items": {
+                "$ref": "#/$defs/BytePath"
+              },
+              "type": [
+                "array",
+                "null"
+              ]
+            },
+            "copied": {
+              "format": "uint",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "include_file": {
+              "$ref": "#/$defs/BytePath"
+            },
+            "skipped": {
+              "items": {
+                "$ref": "#/$defs/Skipped"
+              },
+              "type": [
+                "array",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "include_file"
+          ],
+          "title": "EffectDetails",
+          "type": "object"
+        }
+      },
       "error_codes": [
         "json.invalid_request",
         "json.unsupported_schema_version",

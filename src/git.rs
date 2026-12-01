@@ -1902,31 +1902,135 @@ fn included_ignored_files(cwd: &Path, include_file: &Path) -> Result<Vec<Include
     if candidates.is_empty() {
         return Ok(Vec::new());
     }
-    let mut args = vec![
-        OsString::from("ls-files"),
-        OsString::from("-z"),
-        OsString::from("--others"),
-        OsString::from("--ignored"),
-        OsString::from("--directory"),
-        OsString::from("--exclude-standard"),
-        OsString::from("--"),
-    ];
-    for (candidate, _) in &candidates {
-        let mut pathspec = b":(literal)".to_vec();
-        pathspec.extend_from_slice(candidate);
-        args.push(OsString::from_vec(pathspec));
-    }
-    let output = GitProcess::new(cwd, args)
-        .captured()
-        .context("failed to classify files selected by the include file")?;
-    ensure_success(&output, "git ls-files")?;
-    Ok(included_candidates(cwd, &output.stdout)
+    let files: Vec<_> = candidates
+        .iter()
+        .filter(|(_, directory)| !directory)
+        .map(|(path, _)| *path)
+        .collect();
+    let ignored_files = ignored_include_files(cwd, &files)?;
+    let mut selected: Vec<(Vec<u8>, bool)> = candidates
+        .iter()
+        .filter(|(path, directory)| !directory && ignored_files.contains(*path))
+        .map(|(path, _)| (path.to_vec(), false))
+        .collect();
+    let directories: Vec<_> = candidates
+        .iter()
+        .filter(|(_, directory)| *directory)
+        .map(|(path, _)| *path)
+        .collect();
+    selected.extend(classify_include_directories(
+        cwd,
+        include_file,
+        &directories,
+    )?);
+    selected.sort_by(|left, right| left.0.cmp(&right.0));
+    Ok(selected
         .into_iter()
         .map(|(path, directory)| IncludedPath {
-            path: PathBuf::from(OsString::from_vec(path.to_vec())),
+            path: PathBuf::from(OsString::from_vec(path)),
             directory,
         })
         .collect())
+}
+
+fn ignored_include_files(cwd: &Path, files: &[&[u8]]) -> Result<BTreeSet<Vec<u8>>> {
+    if files.is_empty() {
+        return Ok(BTreeSet::new());
+    }
+    let mut input = Vec::new();
+    for path in files {
+        input.extend_from_slice(path);
+        input.push(0);
+    }
+    let output = GitProcess::new(cwd, ["check-ignore", "-z", "--stdin"]).piped(
+        input,
+        &PipedContexts {
+            start: "failed to start git check-ignore",
+            open_input: "failed to open git check-ignore input",
+            write_input: "failed to write git check-ignore input",
+            writer_panicked: "git check-ignore input writer panicked",
+            await_output: "failed to read git check-ignore output",
+        },
+    )?;
+    match output.status.code() {
+        Some(0) => Ok(output
+            .stdout
+            .split(|byte| *byte == 0)
+            .filter(|entry| !entry.is_empty())
+            .map(<[u8]>::to_vec)
+            .collect()),
+        Some(1) => Ok(BTreeSet::new()),
+        _ => bail!("git check-ignore failed: {}", stderr_detail(&output)),
+    }
+}
+
+fn classify_include_directories(
+    cwd: &Path,
+    include_file: &Path,
+    directories: &[&[u8]],
+) -> Result<Vec<(Vec<u8>, bool)>> {
+    let mut selected = Vec::new();
+    for batch in directories.chunks(32) {
+        let mut args = vec![
+            OsString::from("ls-files"),
+            OsString::from("-z"),
+            OsString::from("--others"),
+            OsString::from("--ignored"),
+            OsString::from("--directory"),
+            OsString::from("--exclude-standard"),
+            OsString::from("--exclude-from"),
+            include_file.as_os_str().to_owned(),
+            OsString::from("--"),
+        ];
+        for candidate in batch {
+            let mut pathspec = b":(literal)".to_vec();
+            pathspec.extend_from_slice(candidate);
+            args.push(OsString::from_vec(pathspec));
+        }
+        let output = GitProcess::new(cwd, args)
+            .captured()
+            .context("failed to classify selected directories")?;
+        ensure_success(&output, "git ls-files")?;
+        append_classified_entries(batch, &output.stdout, &mut selected);
+    }
+    Ok(selected)
+}
+
+fn append_classified_entries(
+    candidates: &[&[u8]],
+    listing: &[u8],
+    selected: &mut Vec<(Vec<u8>, bool)>,
+) {
+    for candidate in candidates {
+        for entry in listing
+            .split(|byte| *byte == 0)
+            .filter(|entry| !entry.is_empty())
+        {
+            let directory = entry.ends_with(b"/");
+            let path = entry.strip_suffix(b"/").unwrap_or(entry);
+            if path
+                .split(|byte| *byte == b'/')
+                .any(|component| component == b".git")
+            {
+                continue;
+            }
+            if path == *candidate {
+                selected.push((candidate.to_vec(), true));
+                continue;
+            }
+            let mut path_prefix = path.to_vec();
+            path_prefix.push(b'/');
+            if candidate.starts_with(&path_prefix) {
+                selected.push((candidate.to_vec(), true));
+            } else {
+                let mut candidate_prefix = candidate.to_vec();
+                candidate_prefix.push(b'/');
+                if path.starts_with(&candidate_prefix) {
+                    selected.push((path.to_vec(), directory));
+                }
+            }
+        }
+    }
 }
 
 fn check_ignored(cwd: &Path, path: &Path, no_index: bool) -> Result<bool> {

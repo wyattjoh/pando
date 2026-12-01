@@ -9213,6 +9213,42 @@ fn json_version_one_responses_are_exclusive_single_documents() {
 }
 
 #[test]
+fn include_effect_details_have_a_runtime_derived_schema_for_both_leaves() {
+    for command in ["switch", "create"] {
+        let output = Command::cargo_bin("pando")
+            .unwrap()
+            .args([command, "--help", "--output", "json"])
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        let value = assert_json_pure(&output);
+        let schemas = &value["result"]["effect_detail_schemas"];
+        let include = &schemas["copy_included_files"];
+        assert!(include.is_object(), "{command}: {schemas}");
+        let properties = include["properties"].as_object().unwrap();
+        for field in [
+            "include_file",
+            "copied",
+            "cloned",
+            "skipped",
+            "absolute_path_warnings",
+        ] {
+            assert!(properties.contains_key(field), "{command}: {include}");
+        }
+        let reason = &include["$defs"]["SkipReason"];
+        assert_eq!(
+            reason["enum"],
+            serde_json::json!([
+                "clone_unsupported",
+                "destination_exists",
+                "contains_worktree"
+            ]),
+            "{command}: {include}"
+        );
+    }
+}
+
+#[test]
 #[allow(clippy::too_many_lines)] // The full stable catalogs stay visible in one compatibility assertion.
 fn json_exact_leaf_help_advertises_complete_operation_contracts() {
     let help = |args: &[&str]| {
@@ -10382,6 +10418,94 @@ fn create_keeps_partially_ignored_directories_at_file_granularity() {
 }
 
 #[test]
+fn negative_include_pattern_is_not_reexpanded_by_directory_classification() {
+    let repo = Repository::new();
+    fs::write(repo.main.join(".gitignore"), "cache/\n").unwrap();
+    fs::write(
+        repo.main.join(".worktreeinclude"),
+        "cache/*\n!cache/excluded/\n",
+    )
+    .unwrap();
+    fs::create_dir_all(repo.main.join("cache/included")).unwrap();
+    fs::create_dir_all(repo.main.join("cache/excluded")).unwrap();
+    fs::write(repo.main.join("cache/included/marker"), "include\n").unwrap();
+    fs::write(repo.main.join("cache/excluded/marker"), "exclude\n").unwrap();
+    let root = repo.temp.path().join("created");
+    let xdg = config_home_with_root(&root);
+
+    let output = create_command(
+        &repo,
+        &xdg,
+        &["create", "topic/negative-include", "--output", "json"],
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let value = assert_json_pure(&output);
+    let effect = value["effects"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|effect| effect["action"] == "copy_included_files")
+        .unwrap();
+    let selected_paths = effect["details"]["cloned"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .chain(effect["details"]["skipped"].as_array().unwrap())
+        .map(|item| {
+            item.get("path")
+                .unwrap_or(item)
+                .get("value")
+                .unwrap()
+                .as_str()
+                .unwrap()
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(selected_paths, ["cache/included"]);
+    assert!(!root.join("topic/negative-include/cache/excluded").exists());
+}
+
+#[test]
+fn many_selected_files_are_checked_without_expanding_git_argv() {
+    let repo = Repository::new();
+    fs::write(repo.main.join(".gitignore"), "*.env\n").unwrap();
+    fs::write(repo.main.join(".worktreeinclude"), "*.env\n").unwrap();
+    let basename = "x".repeat(80);
+    for index in 0..5_000 {
+        fs::write(
+            repo.main
+                .join(format!("candidate-{index:05}-{basename}.env")),
+            "selected\n",
+        )
+        .unwrap();
+    }
+    let root = repo.temp.path().join("created");
+    let xdg = config_home_with_root(&root);
+
+    let output = create_command(
+        &repo,
+        &xdg,
+        &["create", "topic/many-included-files", "--output", "json"],
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let value = assert_json_pure(&output);
+    let effect = value["effects"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|effect| effect["action"] == "copy_included_files")
+        .unwrap();
+    assert_eq!(effect["details"]["copied"], 5_000);
+}
+
+#[test]
 fn create_excludes_nested_repositories_inside_included_directories() {
     let repo = Repository::new();
     fs::write(repo.main.join(".gitignore"), "vendor/other-repository/\n").unwrap();
@@ -10428,6 +10552,143 @@ fn create_excludes_nested_repositories_inside_included_directories() {
     assert_eq!(effect["details"]["skipped"], serde_json::json!([]));
     let destination = root.join("topic/nested-repo/vendor/other-repository");
     assert!(!destination.exists());
+}
+
+#[test]
+fn included_destination_collision_is_preserved_in_human_and_json() {
+    let repo = Repository::new();
+    fs::write(repo.main.join(".gitignore"), "cache/\n").unwrap();
+    fs::write(repo.main.join(".worktreeinclude"), "cache/\n").unwrap();
+    fs::create_dir_all(repo.main.join("cache")).unwrap();
+    fs::write(repo.main.join("cache/source"), "source cache\n").unwrap();
+    let hooks = repo.main.join(".git/hooks");
+    git(
+        &repo.main,
+        ["config", "core.hooksPath", hooks.to_str().unwrap()],
+    );
+    let hook = hooks.join("post-checkout");
+    fs::write(
+        &hook,
+        "#!/bin/sh\nif [ \"$3\" = 1 ]; then mkdir -p cache; printf preexisting > cache/marker; fi\n",
+    )
+    .unwrap();
+    fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+    let root = repo.temp.path().join("created");
+    let xdg = config_home_with_root(&root);
+
+    let human = create_command(&repo, &xdg, &["create", "topic/collision-human"]);
+    assert!(
+        human.status.success(),
+        "{}",
+        String::from_utf8_lossy(&human.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&human.stderr);
+    assert!(
+        root.join("topic/collision-human/cache/marker").exists(),
+        "post-checkout did not seed the target: {stderr}"
+    );
+    assert!(stderr.contains("destination_exists"), "{stderr}");
+    assert_eq!(
+        fs::read_to_string(root.join("topic/collision-human/cache/marker")).unwrap(),
+        "preexisting"
+    );
+
+    let machine = create_command(
+        &repo,
+        &xdg,
+        &["create", "topic/collision-json", "--output", "json"],
+    );
+    assert!(machine.status.success());
+    let value = assert_json_pure(&machine);
+    let effect = value["effects"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|effect| effect["action"] == "copy_included_files")
+        .unwrap();
+    assert_eq!(effect["details"]["skipped"][0]["path"]["value"], "cache");
+    assert_eq!(
+        effect["details"]["skipped"][0]["reason"],
+        "destination_exists"
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("topic/collision-json/cache/marker")).unwrap(),
+        "preexisting"
+    );
+}
+
+#[test]
+fn included_registered_worktree_is_skipped_in_human_and_json() {
+    let repo = Repository::new();
+    fs::write(repo.main.join(".gitignore"), ".claude/\n").unwrap();
+    fs::write(repo.main.join(".worktreeinclude"), ".claude/\n").unwrap();
+    let nested = repo.main.join(".claude/worktrees/nested");
+    add_worktree(&repo.main, &nested, "nested-source-worktree");
+    fs::write(nested.join("marker"), "registered tree\n").unwrap();
+    assert!(
+        git_output(&repo.main, ["worktree", "list", "--porcelain"])
+            .contains(nested.to_str().unwrap())
+    );
+    let listed = Command::cargo_bin("pando")
+        .unwrap()
+        .args(["list", "--output", "json"])
+        .current_dir(&repo.main)
+        .env("HOME", repo.temp.path())
+        .output()
+        .unwrap();
+    assert!(
+        String::from_utf8_lossy(&listed.stdout).contains(nested.to_str().unwrap()),
+        "{}",
+        String::from_utf8_lossy(&listed.stdout)
+    );
+    let root = repo.temp.path().join("created");
+    let xdg = config_home_with_root(&root);
+
+    let human = create_command(&repo, &xdg, &["create", "topic/nested-human"]);
+    assert!(
+        human.status.success(),
+        "{}",
+        String::from_utf8_lossy(&human.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&human.stderr);
+    assert!(stderr.contains("contains_worktree"), "{stderr}");
+    assert_eq!(
+        fs::read_to_string(nested.join("marker")).unwrap(),
+        "registered tree\n"
+    );
+    assert!(
+        !root
+            .join("topic/nested-human/.claude/worktrees/nested")
+            .exists()
+    );
+
+    let machine = create_command(
+        &repo,
+        &xdg,
+        &["create", "topic/nested-json", "--output", "json"],
+    );
+    assert!(machine.status.success());
+    let value = assert_json_pure(&machine);
+    let effect = value["effects"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|effect| effect["action"] == "copy_included_files")
+        .unwrap();
+    assert_eq!(effect["details"]["skipped"][0]["path"]["value"], ".claude");
+    assert_eq!(
+        effect["details"]["skipped"][0]["reason"],
+        "contains_worktree"
+    );
+    assert_eq!(
+        fs::read_to_string(nested.join("marker")).unwrap(),
+        "registered tree\n"
+    );
+    assert!(
+        !root
+            .join("topic/nested-json/.claude/worktrees/nested")
+            .exists()
+    );
 }
 
 #[test]

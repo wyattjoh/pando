@@ -646,7 +646,11 @@ pub fn help(command: &str) -> Value {
     } else {
         Value::Null
     };
-    json!({"outcome":"help","request_schema":request_schema,"response_schema":schemars::schema_for!(protocol::Response),"result_schema":result_schema,"selection_required_context_schema":selection_required_context_schema,"error_codes":errors,"actions":actions})
+    let mut result = json!({"outcome":"help","request_schema":request_schema,"response_schema":schemars::schema_for!(protocol::Response),"result_schema":result_schema,"selection_required_context_schema":selection_required_context_schema,"error_codes":errors,"actions":actions});
+    if matches!(command, "switch" | "create") {
+        result["effect_detail_schemas"] = crate::worktree_plan::effect_detail_schemas();
+    }
+    result
 }
 
 fn emit_err(c: &str, id: Option<String>, code: &str, msg: impl Into<String>) -> Result<()> {

@@ -41,10 +41,38 @@ pub(crate) struct CopyReport {
     pub(crate) absolute_path_warnings: Vec<PathBuf>,
 }
 
-#[derive(serde::Serialize)]
+#[derive(Clone, Copy, Debug, schemars::JsonSchema, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum SkipReason {
+    CloneUnsupported,
+    DestinationExists,
+    ContainsWorktree,
+}
+
+impl std::fmt::Display for SkipReason {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(match self {
+            Self::CloneUnsupported => "clone_unsupported",
+            Self::DestinationExists => "destination_exists",
+            Self::ContainsWorktree => "contains_worktree",
+        })
+    }
+}
+
+#[derive(Clone, Debug, schemars::JsonSchema, serde::Serialize)]
 pub(crate) struct Skipped {
     pub(crate) path: crate::protocol::BytePath,
-    pub(crate) reason: &'static str,
+    pub(crate) reason: SkipReason,
+}
+
+#[derive(schemars::JsonSchema, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct EffectDetails {
+    pub(crate) include_file: crate::protocol::BytePath,
+    pub(crate) copied: Option<usize>,
+    pub(crate) cloned: Option<Vec<crate::protocol::BytePath>>,
+    pub(crate) skipped: Option<Vec<Skipped>>,
+    pub(crate) absolute_path_warnings: Option<Vec<crate::protocol::BytePath>>,
 }
 
 pub(crate) fn copy(
@@ -64,20 +92,23 @@ pub(crate) fn copy(
         let from = source.join(&selection.path);
         let to = destination.join(&selection.path);
         if selection.directory {
-            if registered_worktrees
-                .iter()
-                .any(|worktree| worktree.starts_with(&from))
-            {
+            let canonical_source = from.canonicalize().unwrap_or_else(|_| from.clone());
+            if registered_worktrees.iter().any(|worktree| {
+                worktree
+                    .canonicalize()
+                    .unwrap_or_else(|_| worktree.clone())
+                    .starts_with(&canonical_source)
+            }) {
                 report.skipped.push(Skipped {
                     path: crate::protocol::BytePath::path(&selection.path),
-                    reason: "contains_worktree",
+                    reason: SkipReason::ContainsWorktree,
                 });
                 continue;
             }
             if fs::symlink_metadata(&to).is_ok() {
                 report.skipped.push(Skipped {
                     path: crate::protocol::BytePath::path(&selection.path),
-                    reason: "destination_exists",
+                    reason: SkipReason::DestinationExists,
                 });
                 continue;
             }
@@ -109,7 +140,7 @@ pub(crate) fn copy(
 #[derive(Debug)]
 enum CloneResult {
     Cloned,
-    Skipped(&'static str),
+    Skipped(SkipReason),
 }
 
 fn clone_directory(source: &Path, destination: &Path) -> Result<CloneResult> {
@@ -137,7 +168,7 @@ fn clone_directory_with(
             if let Err(error) = publish_no_replace(&staging, destination) {
                 let _ = fs::remove_dir_all(&staging);
                 if error.kind() == io::ErrorKind::AlreadyExists {
-                    return Ok(CloneResult::Skipped("destination_exists"));
+                    return Ok(CloneResult::Skipped(SkipReason::DestinationExists));
                 }
                 return Err(error).context(format!(
                     "failed to publish clone staging {} into {}",
@@ -148,11 +179,11 @@ fn clone_directory_with(
             Ok(CloneResult::Cloned)
         }
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-            Ok(CloneResult::Skipped("destination_exists"))
+            Ok(CloneResult::Skipped(SkipReason::DestinationExists))
         }
         Err(error) if clone_unsupported(&error) => {
             let _ = fs::remove_dir_all(&staging);
-            Ok(CloneResult::Skipped("clone_unsupported"))
+            Ok(CloneResult::Skipped(SkipReason::CloneUnsupported))
         }
         Err(error) => {
             let _ = fs::remove_dir_all(&staging);
@@ -372,7 +403,7 @@ mod tests {
                 fs::create_dir(staging)?;
                 Err(io::Error::from(io::ErrorKind::Unsupported))
             })?,
-            super::CloneResult::Skipped("clone_unsupported")
+            super::CloneResult::Skipped(super::SkipReason::CloneUnsupported)
         ));
         assert!(!destination.exists());
         assert_eq!(fs::read_dir(destination.parent().unwrap())?.count(), 0);
@@ -420,7 +451,7 @@ mod tests {
                 );
             }
             super::CloneResult::Skipped(reason) => {
-                assert_eq!(reason, "clone_unsupported");
+                assert_eq!(reason, super::SkipReason::CloneUnsupported);
                 assert!(!destination.exists());
                 assert_eq!(fs::read_dir(temp.path())?.count(), 1);
             }
@@ -464,7 +495,7 @@ mod tests {
                 fs::write(destination.join("marker"), "concurrent")?;
                 Ok(())
             })?,
-            CloneResult::Skipped("destination_exists")
+            CloneResult::Skipped(super::SkipReason::DestinationExists)
         ));
         assert_eq!(
             fs::read_to_string(destination.join("marker"))?,

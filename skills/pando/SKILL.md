@@ -309,7 +309,9 @@ pando commit --help --output json   # generated request/response JSON Schemas
 The exact-leaf response includes runtime-derived `request_schema` and
 `response_schema`, complete `error_codes` and `actions`, and a `result_schema`
 for leaves that publish a successful result type (including remove and every
-supported trust leaf). The schemas express the version 1 wire exactly:
+supported trust leaf). Switch and create also expose action-specific
+`effect_detail_schemas`; `copy_included_files` derives its details and stable
+skip-reason enum from the runtime types. The schemas express the version 1 wire exactly:
 request and response `schema_version` accept only the integer `1`, and response
 `status` accepts only `"success"` or `"error"`. A typed error response exits
 nonzero even though its JSON document was emitted successfully.
