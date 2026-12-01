@@ -152,9 +152,11 @@ printf '%s\n' '{"schema_version":1,"input":{"branch":"feature/login","descriptio
   | pando create --input-output json
 ```
 Without `--from`, new branches start at the invoking `HEAD` or the
-remote-tracking ref selected by `worktrees.base: fresh`. See
-[`switch` and `create`](references/commands/switch.md) for explicit start
-points and fetch rules.
+remote-tracking ref selected by `worktrees.base: fresh`. An existing tracking
+ref wins a short-name collision; use `--from refs/heads/<branch>` to select
+the local branch and record it as the parent. See [`switch` and
+`create`](references/commands/switch.md) for explicit start points and fetch
+rules.
 The picker shows local HEAD committer timestamps and uses the same anchored
 `.../` path abbreviation as human `pando list` output. It starts in the
 configured sort mode. Ctrl-S cycles Git order, branch A-Z, last commit newest-first, and

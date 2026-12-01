@@ -13355,6 +13355,172 @@ fn create_only_records_a_parent_for_an_explicit_local_branch() {
 }
 
 #[test]
+fn create_from_orphaned_tracking_ref_does_not_record_a_parent() {
+    let repo = Repository::new();
+    let remote_tip = git_output(&repo.main, ["rev-parse", "HEAD"]);
+    let local_tip = advance_local_head(&repo);
+    git(
+        &repo.main,
+        [
+            "update-ref",
+            "refs/remotes/unconfigured/collision",
+            &remote_tip,
+        ],
+    );
+    git(&repo.main, ["branch", "unconfigured/collision", &local_tip]);
+    let root = repo.temp.path().join("created");
+    let xdg = config_home_with_root(&root);
+    let args = [
+        "create",
+        "child",
+        "--from",
+        "unconfigured/collision",
+        "--output",
+        "json",
+    ];
+
+    let output = create_command(&repo, &xdg, &[&args[..], &["--fetch"]].concat());
+    assert!(!output.status.success(), "{output:?}");
+    let error = &assert_json_pure(&output)["error"];
+    assert_eq!(error["code"], "create.fetch_not_applicable");
+    assert!(error["message"].as_str().unwrap().contains("unconfigured"));
+    assert!(!root.exists());
+
+    let output = create_command(&repo, &xdg, &args);
+    assert!(output.status.success(), "{output:?}");
+    let body = assert_json_pure(&output);
+    assert_eq!(body["result"]["start_point"], remote_tip);
+    assert_eq!(body["result"]["base_ref"], "unconfigured/collision");
+    assert!(body["result"].get("parent").is_none());
+    assert_eq!(
+        git_output(&root.join("child"), ["rev-parse", "HEAD"]),
+        remote_tip
+    );
+    assert_no_branch_parent(&repo.main, "child");
+}
+
+#[test]
+fn create_from_local_branch_with_remote_prefix_announces_parent_on_stderr() {
+    let repo = Repository::new();
+    add_local_origin(&repo);
+    let parent = "origin/collision";
+    git(&repo.main, ["tag", "--no-sign", parent]);
+    let tip = advance_local_head(&repo);
+    git(&repo.main, ["branch", parent]);
+    let root = repo.temp.path().join("created");
+    let xdg = config_home_with_root(&root);
+    let args = ["create", "child", "--from", parent];
+
+    let output = create_command(
+        &repo,
+        &xdg,
+        &[&args[..], &["--fetch", "--output", "json"]].concat(),
+    );
+    assert!(!output.status.success(), "{output:?}");
+    let error = &assert_json_pure(&output)["error"];
+    assert_eq!(error["code"], "create.fetch_not_applicable");
+    assert!(error["message"].as_str().unwrap().contains("local branch"));
+    assert!(!root.exists());
+
+    let output = create_command(&repo, &xdg, &args);
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(output.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("Recorded parent branch \"origin/collision\""),
+        "{stderr}"
+    );
+    let destination = root.canonicalize().unwrap().join("child");
+    assert_eq!(
+        output.stdout,
+        format!("{}\n", destination.display()).as_bytes()
+    );
+    assert_eq!(git_output(&destination, ["rev-parse", "HEAD"]), tip);
+    assert_eq!(
+        git_output(
+            &repo.main,
+            ["config", "--local", "branch.child.pando-parent"]
+        ),
+        parent
+    );
+    assert_eq!(
+        git_output(
+            &repo.main,
+            ["config", "--local", "branch.child.pando-parent-tip"]
+        ),
+        tip
+    );
+}
+
+#[test]
+fn create_from_tag_with_remote_prefix_does_not_fetch_or_record_a_parent() {
+    let repo = Repository::new();
+    add_local_origin(&repo);
+    let tag = "origin/release";
+    let tip = git_output(&repo.main, ["rev-parse", "HEAD"]);
+    git(&repo.main, ["tag", "--no-sign", "-a", tag, "-m", "release"]);
+    advance_local_head(&repo);
+    let root = repo.temp.path().join("created");
+    let xdg = config_home_with_root(&root);
+    let args = ["create", "child", "--from", tag, "--output", "json"];
+
+    let output = create_command(&repo, &xdg, &[&args[..], &["--fetch"]].concat());
+    assert!(!output.status.success(), "{output:?}");
+    let error = &assert_json_pure(&output)["error"];
+    assert_eq!(error["code"], "create.fetch_not_applicable");
+    assert!(error["message"].as_str().unwrap().contains("revision"));
+    assert!(!root.exists());
+
+    let output = create_command(&repo, &xdg, &args);
+    assert!(output.status.success(), "{output:?}");
+    let body = assert_json_pure(&output);
+    assert_eq!(body["result"]["start_point"], tip);
+    assert!(body["result"].get("parent").is_none());
+    assert!(body["result"].get("base_ref").is_none());
+    assert_eq!(git_output(&root.join("child"), ["rev-parse", "HEAD"]), tip);
+    assert_no_branch_parent(&repo.main, "child");
+}
+
+#[test]
+fn create_from_unfetched_configured_branch_can_fetch_it_explicitly() {
+    let repo = Repository::new();
+    let origin = add_local_origin(&repo);
+    git(
+        &repo.main,
+        ["remote", "add", "mirror", origin.to_str().unwrap()],
+    );
+    let tip = git_output(&repo.main, ["rev-parse", "refs/remotes/origin/main"]);
+    let root = repo.temp.path().join("created");
+    let xdg = config_home_with_root(&root);
+    let args = [
+        "create",
+        "child",
+        "--from",
+        "mirror/main",
+        "--output",
+        "json",
+    ];
+
+    let output = create_command(&repo, &xdg, &args);
+    assert!(!output.status.success(), "{output:?}");
+    let error = &assert_json_pure(&output)["error"];
+    assert_eq!(error["code"], "create.base_unavailable");
+    assert!(error["message"].as_str().unwrap().contains("--fetch"));
+    assert!(!root.exists());
+
+    let output = create_command(&repo, &xdg, &[&args[..], &["--fetch"]].concat());
+    assert!(output.status.success(), "{output:?}");
+    let body = assert_json_pure(&output);
+    assert_eq!(body["result"]["base_ref"], "mirror/main");
+    assert_eq!(body["result"]["start_point"], tip);
+    assert_eq!(git_output(&root.join("child"), ["rev-parse", "HEAD"]), tip);
+    assert_eq!(
+        git_output(&repo.main, ["rev-parse", "refs/remotes/mirror/main"]),
+        tip
+    );
+    assert_no_branch_parent(&repo.main, "child");
+}
+
+#[test]
 fn create_from_remote_fetch_is_exact_and_waits_for_hook_approval() {
     let repo = Repository::new();
     let origin = add_local_origin(&repo);

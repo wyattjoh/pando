@@ -113,14 +113,16 @@ announcement, and both dry runs name the resolved base and its commit, for
 example `from branch "origin/main" at <commit>`.
 
 `--from <REF>` overrides `worktrees.base` for a genuinely new branch.
-A `<remote>/<branch>` on a configured remote (longest matching remote name
-first) selects the remote-tracking branch, even if a local branch has the
-same name. Use `refs/heads/<branch>` to explicitly select that local branch.
-Other exact local branch names win over same-named tags. Pando otherwise
-accepts any Git revision that resolves to a commit, such as an annotated tag,
-a commit ID, `HEAD`, or `HEAD~1`. With `--from`, `switch`
-requires a branch argument; it does not open the picker. Both commands
-complete local branches and remote-qualified branch names for `--from`.
+An existing remote-tracking branch wins over a same-named local branch or
+tag, even when its remote is no longer configured. Use `refs/heads/<branch>`
+to explicitly select that local branch. Without a matching tracking ref, an
+exact local branch wins over a same-named tag. Pando otherwise accepts any Git
+revision that resolves to a commit, such as an annotated tag, a commit ID,
+`HEAD`, or `HEAD~1`. Only an unresolved `<remote>/<branch>` on a configured
+remote is treated as unfetched. When configured remote names overlap, the
+longest match wins. With `--from`, `switch` requires a branch argument; it
+does not open the picker. Both commands complete local branches and
+remote-qualified branch names for `--from`.
 
 Only a local branch selected with `--from` becomes the **parent branch** of a
 new topic. After creation (and any requested description), Pando writes
@@ -137,9 +139,10 @@ remote-tracking ref, after any required post-create hook approval. It
 works with `--from <remote>/<branch>` regardless of the configured base
 mode, or with the default start selected by `worktrees.base: fresh` when
 `--from` is omitted. Local branches and revisions passed to `--from` are
-never fetched. A remote-tracking start that has not been fetched is an
-error with guidance to use `--fetch`. Dry runs use the current local
-commit and report the fetch without attempting it.
+never fetched, and a tracking ref with no configured remote cannot be
+refreshed. A remote-tracking start on a configured remote that has not been
+fetched is an error with guidance to use `--fetch`. Dry runs use the current
+local commit and report the fetch without attempting it.
 
 Staged/unstaged/untracked changes stay in the source
 worktree and only produce a warning — they are never copied. Created

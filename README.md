@@ -100,11 +100,11 @@ Branch resolution is local and has no implicit fetch:
 
 New branches start where `worktrees.base` says. Under the default `head` that is the invoking worktree's committed `HEAD`, including when it is detached. Under `fresh` it is the remote-tracking ref of the configured `worktrees.target-branch`, or of the branch named by the remote's `origin/HEAD` when no target branch is set; the confirmation, the `create` announcement, and both dry runs name that base and its commit. Nothing is fetched implicitly: `fresh` reads the tracking ref exactly as it stands, and a base that resolves to nothing or was never fetched is a hard error naming the fix.
 
-`pando switch <branch> --from <ref>` and `pando create <branch> --from <ref>` override the configured starting point for a genuinely new branch. A configured `<remote>/<branch>` selects the remote-tracking ref even if a local branch shares its name; use `refs/heads/<branch>` to select the local branch instead. Otherwise, an exact local branch wins over a same-named tag, and revisions such as a tag, commit ID, or `HEAD` are accepted.
+`pando switch <branch> --from <ref>` and `pando create <branch> --from <ref>` override the configured starting point for a genuinely new branch. An existing remote-tracking branch wins over a same-named local branch or tag, even if the remote is no longer configured. Use `refs/heads/<branch>` to select the local branch instead. Without a matching tracking ref, an exact local branch wins over a same-named tag, and revisions such as a tag, commit ID, or `HEAD` are accepted before treating an unresolved `<remote>/<branch>` as unfetched.
 
 Starting a new topic from a local branch records that branch as its parent. The repository-local keys `branch.<topic>.pando-parent-tip` and `branch.<topic>.pando-parent` store the start commit and parent name, independently of Git upstream tracking. Git preserves the record when renaming the topic and removes it when deleting the topic. Other start points do not record a parent.
 
-`--fetch` refreshes exactly one remote-tracking start point (`--from <remote>/<branch>` or the configured `fresh` base), after any required post-create hook approval. A dry run reports the fetch without attempting it.
+`--fetch` refreshes exactly one remote-tracking start point from a configured remote (`--from <remote>/<branch>` or the configured `fresh` base), after any required post-create hook approval. A dry run reports the fetch without attempting it.
 
 Staged, unstaged, and untracked changes stay in the source worktree and produce a warning; they are not copied. Git validates names before prompting or mutation. Bare repositories may switch among existing linked worktrees, but cannot create new ones.
 

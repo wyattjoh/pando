@@ -595,6 +595,28 @@ impl<'cwd> HistoryObservation<'cwd> {
         branch_commit_observed(self.cwd, reference)
     }
 
+    /// Resolves a possible revision, distinguishing no commit from a Git failure.
+    pub(crate) fn find_commit(self, reference: &str) -> Result<Option<String>> {
+        let output = run_git(
+            self.cwd,
+            [
+                "rev-parse",
+                "--verify",
+                "--quiet",
+                "--end-of-options",
+                &format!("{reference}^{{commit}}"),
+            ],
+        )
+        .with_context(|| format!("failed to inspect revision {reference:?}"))?;
+        if output.status.code() == Some(1) && output.stderr.is_empty() {
+            return Ok(None);
+        }
+        ensure_success(&output, &format!("resolving revision {reference:?}"))?;
+        Ok(Some(
+            String::from_utf8_lossy(&output.stdout).trim().to_owned(),
+        ))
+    }
+
     pub(crate) fn is_ancestor(self, ancestor: &str, descendant: &str) -> Result<bool> {
         ancestry_observed(self.cwd, ancestor, descendant)
     }

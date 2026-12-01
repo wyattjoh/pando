@@ -307,21 +307,29 @@ impl<'repository> Snapshot<'repository> {
             StartOrigin::InvokingHead => self.head_commit.clone(),
             StartOrigin::LocalBranch(branch) => self.local_commits[branch].clone(),
             StartOrigin::RemoteTracking(base_ref) => {
-                let reference = base_ref.reference();
-                // Do not allow fetch-refspec syntax in the branch slot.
-                if base_ref.branch.contains(['*', ':']) {
-                    bail!("invalid remote-tracking start point {reference:?}; name one branch without refspec syntax");
-                }
-                match self.remote_commit(&reference) {
-                    Some(commit) if !fetch.refreshes() => commit.to_owned(),
-                    _ => return Ok(BaseResolution::FetchRequired(ExactFetch { base_ref: base_ref.clone() })),
+                return self.remote_start(base_ref.clone(), fetch);
+            }
+            StartOrigin::Revision(spec) => {
+                let history = HistoryObservation::new(&self.repository.current().path);
+                if let Some((remote, branch)) = self.configured_start_remote(spec) {
+                    // A configured prefix alone isn't evidence of a tracking ref.
+                    // Resolve a tag or other revision before treating it as unfetched.
+                    let Some(commit) = history.find_commit(spec)? else {
+                        return self.remote_start(
+                            BaseRef {
+                                remote: remote.into(),
+                                branch: branch.into(),
+                            },
+                            fetch,
+                        );
+                    };
+                    commit
+                } else {
+                    history.commit(spec).with_context(|| format!(
+                        "start point {spec:?} is unavailable; use a local branch, a valid commit revision, or <remote>/<branch> on a configured remote"
+                    ))?
                 }
             }
-            StartOrigin::Revision(spec) => HistoryObservation::new(&self.repository.current().path)
-                .commit(spec)
-                .with_context(|| format!(
-                    "start point {spec:?} is unavailable; use a local branch, a valid commit revision, or <remote>/<branch> on a configured remote"
-                ))?,
         };
         if fetch.requested() {
             let message = match origin {
@@ -334,11 +342,39 @@ impl<'repository> Snapshot<'repository> {
                 return Ok(BaseResolution::FetchNotApplicable(message));
             }
         }
-        Ok(BaseResolution::Resolved(NewBranchBase {
-            commit,
-            origin,
-            fetch_output: None,
-        }))
+        Ok(BaseResolution::resolved(origin, commit))
+    }
+
+    fn remote_start(&self, base_ref: BaseRef, fetch: FetchIntent) -> Result<BaseResolution> {
+        let reference = base_ref.reference();
+        // Do not allow fetch-refspec syntax in the branch slot.
+        if base_ref.branch.contains(['*', ':']) {
+            bail!(
+                "invalid remote-tracking start point {reference:?}; name one branch without refspec syntax"
+            );
+        }
+        let configured = self.remote_urls.contains_key(&base_ref.remote);
+        match self.remote_commit(&reference) {
+            Some(_) if !configured && fetch.requested() => {
+                Ok(BaseResolution::FetchNotApplicable(format!(
+                    "--fetch cannot refresh tracking ref {reference:?} from an unconfigured remote"
+                )))
+            }
+            Some(commit) if !fetch.refreshes() => Ok(BaseResolution::resolved(
+                StartOrigin::RemoteTracking(base_ref),
+                commit.to_owned(),
+            )),
+            _ => {
+                let requirement = ExactFetch {
+                    base_ref,
+                    configured,
+                };
+                if !configured && fetch.requested() {
+                    bail!("{}", requirement.unavailable_message());
+                }
+                Ok(BaseResolution::FetchRequired(requirement))
+            }
+        }
     }
 
     fn classify_start(&self, spec: &str) -> StartOrigin {
@@ -348,9 +384,12 @@ impl<'repository> Snapshot<'repository> {
             }
             return StartOrigin::Revision(spec.to_owned());
         }
-        // A configured remote prefix denotes a tracking ref even if a local
-        // branch shares the short name. refs/heads/ explicitly selects the latter.
-        if let Some((remote, branch)) = configured_remote(&self.remotes, spec) {
+        // An actual tracking ref wins over a local name, even if that ref
+        // has outlived its remote configuration.
+        if let Some((remote, branch)) = self
+            .remote_commit(spec)
+            .and_then(|_| configured_remote(&self.remotes, spec).or_else(|| spec.split_once('/')))
+        {
             return StartOrigin::RemoteTracking(BaseRef {
                 remote: remote.into(),
                 branch: branch.into(),
@@ -360,6 +399,13 @@ impl<'repository> Snapshot<'repository> {
             return StartOrigin::LocalBranch(spec.to_owned());
         }
         StartOrigin::Revision(spec.to_owned())
+    }
+
+    fn configured_start_remote<'a>(&'a self, spec: &'a str) -> Option<(&'a str, &'a str)> {
+        if spec.starts_with("refs/heads/") {
+            return None;
+        }
+        configured_remote(&self.remotes, spec)
     }
 
     fn fresh_base_ref(&self, configured_target: Option<&str>) -> Result<BaseRef> {
@@ -474,16 +520,33 @@ pub(crate) enum BaseResolution {
     FetchNotApplicable(String),
 }
 
+impl BaseResolution {
+    fn resolved(origin: StartOrigin, commit: String) -> Self {
+        Self::Resolved(NewBranchBase {
+            commit,
+            origin,
+            fetch_output: None,
+        })
+    }
+}
+
 /// The exact ref mutation required before the complete plan can be rebuilt.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct ExactFetch {
     pub(crate) base_ref: BaseRef,
+    configured: bool,
 }
 
 impl ExactFetch {
     #[must_use]
     pub(crate) fn unavailable_message(&self) -> String {
         let reference = self.base_ref.reference();
+        if !self.configured {
+            return format!(
+                "the base ref {reference:?} is unavailable; configure remote {:?} before using --fetch",
+                self.base_ref.remote
+            );
+        }
         format!(
             "the base ref {reference:?} has not been fetched into this clone; run 'git fetch {} {}' or pass --fetch",
             self.base_ref.remote, self.base_ref.branch
