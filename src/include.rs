@@ -160,13 +160,67 @@ fn clonefile(source: &Path, destination: &Path) -> io::Result<()> {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "linux")]
+fn clonefile(source: &Path, destination: &Path) -> io::Result<()> {
+    clone_linux_tree(source, destination)
+}
+
+#[cfg(target_os = "linux")]
+fn clone_linux_tree(source: &Path, destination: &Path) -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let metadata = fs::symlink_metadata(source)?;
+    if metadata.file_type().is_symlink() {
+        return symlink(fs::read_link(source)?, destination);
+    }
+    if metadata.is_dir() {
+        fs::create_dir(destination)?;
+        for entry in fs::read_dir(source)? {
+            let entry = entry?;
+            clone_linux_tree(&entry.path(), &destination.join(entry.file_name()))?;
+        }
+        fs::set_permissions(destination, fs::Permissions::from_mode(metadata.mode()))?;
+        fs::File::open(destination)?.set_times(
+            fs::FileTimes::new()
+                .set_accessed(metadata.accessed()?)
+                .set_modified(metadata.modified()?),
+        )?;
+        return Ok(());
+    }
+    if !metadata.is_file() {
+        return Ok(());
+    }
+
+    let input = fs::File::open(source)?;
+    let output = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(destination)?;
+    // FICLONE: the kernel rejects unsupported filesystems; never fall back to a byte copy.
+    // SAFETY: both descriptors are valid for the duration of the ioctl call.
+    if unsafe { nix::libc::ioctl(output.as_raw_fd(), 0x4004_9409_u64, input.as_raw_fd()) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    fs::set_permissions(destination, fs::Permissions::from_mode(metadata.mode()))?;
+    output.set_times(
+        fs::FileTimes::new()
+            .set_accessed(metadata.accessed()?)
+            .set_modified(metadata.modified()?),
+    )?;
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+use std::os::fd::AsRawFd;
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 fn clonefile(_source: &Path, _destination: &Path) -> io::Result<()> {
     Err(io::Error::from(io::ErrorKind::Unsupported))
 }
 
 fn clone_unsupported(error: &io::Error) -> bool {
-    error.kind() == io::ErrorKind::Unsupported || matches!(error.raw_os_error(), Some(45 | 95 | 38))
+    error.kind() == io::ErrorKind::Unsupported
+        || matches!(error.raw_os_error(), Some(22 | 18 | 45 | 95 | 38))
 }
 
 fn copy_entry(from: &Path, to: &Path) -> Result<bool> {
@@ -237,6 +291,74 @@ mod tests {
                 Err(io::Error::from(io::ErrorKind::Unsupported))
             }
         )?);
+        assert!(!destination.exists());
+        assert_eq!(fs::read_dir(destination.parent().unwrap())?.count(), 0);
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_reflink_walk_preserves_tree_metadata_and_symlinks() -> anyhow::Result<()> {
+        use super::clonefile;
+        use std::{
+            os::unix::fs::{PermissionsExt, symlink},
+            path::PathBuf,
+        };
+
+        let temp = tempfile::tempdir()?;
+        let source = temp.path().join("source");
+        let destination = temp.path().join("destination");
+        fs::create_dir_all(source.join("nested"))?;
+        let file = source.join("nested/file");
+        fs::write(&file, "contents")?;
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o640))?;
+        let modified =
+            std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        fs::File::open(&file)?.set_times(fs::FileTimes::new().set_modified(modified))?;
+        symlink("../outside", source.join("nested/link"))?;
+
+        match clonefile(&source, &destination) {
+            Ok(()) => {
+                assert_eq!(fs::read(destination.join("nested/file"))?, b"contents");
+                assert_eq!(
+                    fs::metadata(destination.join("nested/file"))?
+                        .permissions()
+                        .mode()
+                        & 0o777,
+                    0o640
+                );
+                assert_eq!(
+                    fs::metadata(destination.join("nested/file"))?.modified()?,
+                    modified
+                );
+                assert_eq!(
+                    fs::read_link(destination.join("nested/link"))?,
+                    PathBuf::from("../outside")
+                );
+            }
+            Err(error) if super::clone_unsupported(&error) => assert!(!destination.exists()),
+            Err(error) => return Err(error.into()),
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn failed_clone_removes_its_partial_staging_path() -> anyhow::Result<()> {
+        use super::clone_directory_with;
+        let temp = tempfile::tempdir()?;
+        let source = temp.path().join("source");
+        let destination = temp.path().join("new/directory");
+        fs::create_dir_all(&source)?;
+        let error = clone_directory_with(&source, &destination, |_source, staging| {
+            fs::create_dir(staging)?;
+            fs::write(staging.join("partial"), "partial")?;
+            Err(io::Error::from(io::ErrorKind::Other))
+        })
+        .unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<io::Error>().unwrap().kind(),
+            io::ErrorKind::Other
+        );
         assert!(!destination.exists());
         assert_eq!(fs::read_dir(destination.parent().unwrap())?.count(), 0);
         Ok(())
