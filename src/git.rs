@@ -3,15 +3,22 @@ use std::{
     ffi::{OsStr, OsString},
     fs::{self, OpenOptions},
     io::{self, IsTerminal, Read, Write},
-    os::unix::ffi::{OsStrExt, OsStringExt},
+    os::{
+        fd::AsRawFd,
+        unix::{
+            ffi::{OsStrExt, OsStringExt},
+            process::CommandExt,
+        },
+    },
     path::{Path, PathBuf},
-    process::{Command, ExitStatus, Output, Stdio},
+    process::{Child, Command, ExitStatus, Output, Stdio},
     sync::{
         OnceLock,
         atomic::{AtomicUsize, Ordering},
         mpsc::{self, SyncSender},
     },
     thread,
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -102,7 +109,11 @@ impl GitProcess {
                 label
             });
         let mut command = Command::new("git");
-        command.args(&args).current_dir(cwd);
+        // Partial clones must not turn local observations into implicit fetches.
+        command
+            .args(&args)
+            .current_dir(cwd)
+            .env("GIT_NO_LAZY_FETCH", "1");
         Self {
             command,
             diagnostic_label,
@@ -135,6 +146,28 @@ impl GitProcess {
     fn captured(mut self) -> std::io::Result<Output> {
         let _span = debug::Span::new(self.diagnostic_label);
         self.command.stdin(Stdio::null()).output()
+    }
+
+    fn bounded_capture(mut self, timeout: Duration, limit: usize) -> Result<Output> {
+        let _span = debug::Span::new(self.diagnostic_label);
+        let mut child = self
+            .command
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .process_group(0)
+            .spawn()?;
+        let output = bounded_git_output(&mut child, timeout, limit);
+        if output.is_err() {
+            // Git can start a transport or credential helper that still holds
+            // the pipes. Terminate the group before reaping its Git leader.
+            if let Ok(pid) = libc::pid_t::try_from(child.id()) {
+                // SAFETY: Git was started as the leader of its own process group.
+                unsafe { libc::kill(-pid, libc::SIGKILL) };
+            }
+            let _ = child.wait();
+        }
+        output
     }
 
     fn captured_inheriting_stdin(mut self) -> std::io::Result<Output> {
@@ -218,6 +251,67 @@ impl GitProcess {
             writer?;
         }
         Ok(output)
+    }
+}
+
+fn bounded_git_output(child: &mut Child, timeout: Duration, limit: usize) -> Result<Output> {
+    let mut stdout = child.stdout.take().context("Git has no stdout pipe")?;
+    let mut stderr = child.stderr.take().context("Git has no stderr pipe")?;
+    let poll_pipe = |fd| libc::pollfd {
+        fd,
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    let mut pipes = [poll_pipe(stdout.as_raw_fd()), poll_pipe(stderr.as_raw_fd())];
+    let mut output = [Vec::new(), Vec::new()];
+    let started = Instant::now();
+    loop {
+        let remaining = timeout.saturating_sub(started.elapsed());
+        if remaining.is_zero() {
+            bail!("Git did not finish within {} seconds", timeout.as_secs());
+        }
+        if pipes.iter().all(|pipe| pipe.fd < 0) {
+            if let Some(status) = child.try_wait()? {
+                let [stdout, stderr] = output;
+                return Ok(Output {
+                    status,
+                    stdout,
+                    stderr,
+                });
+            }
+            thread::sleep(remaining.min(Duration::from_millis(10)));
+            continue;
+        }
+        let millis = i32::try_from(remaining.as_millis().max(1)).unwrap_or(i32::MAX);
+        // SAFETY: the two poll descriptors are backed by the open child pipes.
+        let ready = unsafe { libc::poll(pipes.as_mut_ptr(), 2, millis) };
+        if ready < 0 {
+            let error = io::Error::last_os_error();
+            if error.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(error.into());
+        }
+        let readers: [&mut dyn Read; 2] = [&mut stdout, &mut stderr];
+        for ((pipe, reader), (name, capture)) in pipes
+            .iter_mut()
+            .zip(readers)
+            .zip(["stdout", "stderr"].into_iter().zip(&mut output))
+        {
+            if pipe.revents == 0 {
+                continue;
+            }
+            let mut buffer = [0; 8192];
+            match reader.read(&mut buffer) {
+                Ok(0) => pipe.fd = -1,
+                Ok(count) if count <= limit - capture.len() => {
+                    capture.extend_from_slice(&buffer[..count]);
+                }
+                Ok(_) => bail!("Git {name} exceeded the {limit}-byte limit"),
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                Err(error) => return Err(error).with_context(|| format!("reading Git {name}")),
+            }
+        }
     }
 }
 
@@ -1658,7 +1752,7 @@ pub(crate) struct BranchRefObservation {
     pub(crate) remote_branches: Vec<String>,
     pub(crate) remote_commits: HashMap<String, String>,
     pub(crate) remotes: Vec<String>,
-    pub(crate) remote_urls: HashMap<String, String>,
+    pub(crate) remote_urls: HashMap<String, RemoteUrls>,
     pub(crate) upstreams: HashMap<String, BranchUpstream>,
     pub(crate) origin_head: Option<String>,
     pub(crate) parents: HashMap<String, BranchParent>,
@@ -1719,26 +1813,119 @@ impl<'cwd> RefMutation<'cwd> {
     }
 }
 
+/// An exact branch advertised by the selected remote, or a successful lookup
+/// that did not find it. Transport and output failures are errors, not absence.
+pub(crate) enum RemoteBranch {
+    Present,
+    Missing,
+}
+
+/// Read-only observation of remote refs. Does not download objects or write refs.
+pub(crate) struct RemoteRefObservation<'cwd> {
+    cwd: &'cwd Path,
+}
+
+impl<'cwd> RemoteRefObservation<'cwd> {
+    pub(crate) fn new(cwd: &'cwd Path) -> Self {
+        Self { cwd }
+    }
+
+    pub(crate) fn branch(self, remote: &str, branch: &str) -> Result<RemoteBranch> {
+        let reference = format!("refs/heads/{branch}");
+        // Resolving a remote name through Git uses its first fetch URL, not pushurl.
+        let mut process = GitProcess::new(
+            self.cwd,
+            [
+                "ls-remote",
+                "--exit-code",
+                "--heads",
+                "--",
+                remote,
+                &reference,
+            ],
+        )
+        .disable_terminal_prompt();
+        process
+            .command
+            .env("GIT_ASKPASS", "false")
+            .env("SSH_ASKPASS_REQUIRE", "never");
+        let output = process.bounded_capture(Duration::from_secs(15), 64 * 1024)?;
+        if output.status.code() == Some(2) && output.stdout.is_empty() {
+            return Ok(RemoteBranch::Missing);
+        }
+        ensure_success(&output, "git ls-remote")?;
+        if output.stdout.is_empty() || !output.stdout.ends_with(b"\n") {
+            bail!("git ls-remote returned incomplete ref output");
+        }
+        // Git patterns can match at a slash boundary anywhere in a ref name.
+        // Accept only the exact advertised ref in the heads namespace.
+        let mut present = false;
+        for record in output.stdout[..output.stdout.len() - 1].split(|byte| *byte == b'\n') {
+            let mut fields = record.split(|byte| *byte == b'\t');
+            let (Some(oid), Some(name), None) = (fields.next(), fields.next(), fields.next())
+            else {
+                bail!("git ls-remote returned a malformed ref record");
+            };
+            if std::str::from_utf8(oid)
+                .ok()
+                .and_then(normalized_head)
+                .is_none()
+                || !name.starts_with(b"refs/heads/")
+            {
+                bail!("git ls-remote returned a malformed branch record");
+            }
+            if name == reference.as_bytes() {
+                if present {
+                    bail!("git ls-remote returned duplicate records for the base branch");
+                }
+                present = true;
+            }
+        }
+        Ok(if present {
+            RemoteBranch::Present
+        } else {
+            RemoteBranch::Missing
+        })
+    }
+}
+
 pub(crate) fn validate_branch_name(cwd: &Path, branch: &str) -> Result<()> {
     validate_branch(cwd, branch)
 }
 
-fn configured_remote_urls(cwd: &Path) -> Result<(Vec<String>, HashMap<String, String>)> {
+#[derive(Default)]
+pub(crate) struct RemoteUrls {
+    pub(crate) fetch: Option<String>,
+    pub(crate) push: Vec<String>,
+}
+
+fn configured_remote_urls(cwd: &Path) -> Result<(Vec<String>, HashMap<String, RemoteUrls>)> {
     let output = run_git(cwd, ["remote", "-v"])?;
     ensure_success(&output, "git remote -v")?;
-    let mut remote_urls = HashMap::new();
+    let mut remote_urls = HashMap::<String, RemoteUrls>::new();
     for line in String::from_utf8_lossy(&output.stdout).lines() {
         let Some((remote, value)) = line.split_once('\t') else {
             continue;
         };
-        let Some(url) = value.strip_suffix(" (fetch)") else {
-            continue;
-        };
-        remote_urls
-            .entry(remote.to_owned())
-            .or_insert_with(|| url.to_owned());
+        if let Some(url) = value.strip_suffix(" (fetch)") {
+            remote_urls
+                .entry(remote.to_owned())
+                .or_default()
+                .fetch
+                .get_or_insert_with(|| url.to_owned());
+        } else if let Some(url) = value.strip_suffix(" (push)") {
+            remote_urls
+                .entry(remote.to_owned())
+                .or_default()
+                .push
+                .push(url.to_owned());
+        }
     }
-    let mut remotes: Vec<_> = remote_urls.keys().cloned().collect();
+    let mut remotes: Vec<_> = remote_urls
+        .iter()
+        .filter(|(_, urls)| urls.fetch.is_some())
+        .map(|(name, _)| name.clone())
+        .collect();
     remotes.sort();
     Ok((remotes, remote_urls))
 }
@@ -1778,8 +1965,8 @@ impl RemoteFetchMappings {
         Ok(Self(mappings))
     }
 
-    /// Proves a unique source and destination among the remote's active
-    /// mappings. A spelling alone is not evidence that Git fetched that branch.
+    /// Identifies a unique local tracking ref for metadata history. This maps
+    /// names from fetch configuration; it says nothing about remote publication.
     pub(crate) fn tracking_branch(&self, remote: &str, branch: &str) -> Option<String> {
         let specs = self.0.get(remote)?;
         let source = format!("refs/heads/{branch}");

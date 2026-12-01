@@ -7608,11 +7608,17 @@ fn pr_exact_leaf_help_describes_the_pr_contract() {
     );
     assert!(result["result_schema"].to_string().contains("head_branch"));
     assert!(result["result_schema"].to_string().contains("base_source"));
+    assert!(
+        result["result_schema"]
+            .to_string()
+            .contains("base_publication_checked")
+    );
     let error_codes = result["error_codes"].as_array().unwrap();
     for code in [
         "provider.creation_failed",
         "pr.invalid_base",
         "pr.base_unpublished",
+        "pr.base_verification_failed",
     ] {
         assert!(
             error_codes.iter().any(|entry| entry == code),
@@ -7728,9 +7734,37 @@ fn configure_test_forge_remote(repo: &Repository) -> PathBuf {
     let bare = repo.temp.path().join("forge.git");
     fs::create_dir(&bare).unwrap();
     git(&bare, ["init", "--bare"]);
+    // Keep the forge URL visible to Pando, and route both Git transports to
+    // local bare fixtures without making a network connection.
+    let ssh = repo.temp.path().join("fixture-ssh");
+    fs::write(
+        &ssh,
+        r#"#!/bin/sh
+for arg do command=$arg; done
+case "$command" in
+  "git-upload-pack "*)
+    case "$FIXTURE_LOOKUP" in
+      fail) printf 'fixture transport unavailable\n' >&2; exit 1 ;;
+      overflow) dd if=/dev/zero bs=1024 count=80 >&2 2>/dev/null; exit 1 ;;
+      stall) exec sleep 60 ;;
+    esac
+    service=git-upload-pack ;;
+  "git-receive-pack "*) service=git-receive-pack ;;
+  *) exit 1 ;;
+esac
+case "$command" in
+  *alice/project.git\') target=forge.git ;;
+  *bob/fork.git\') target=fork.git ;;
+  *) exit 1 ;;
+esac
+exec "$service" "$(dirname "$0")/$target"
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&ssh, fs::Permissions::from_mode(0o755)).unwrap();
     git(
         &repo.main,
-        ["config", "remote.origin.pushurl", bare.to_str().unwrap()],
+        ["config", "core.sshCommand", &format!("'{}'", ssh.display())],
     );
     bare
 }
@@ -7781,6 +7815,7 @@ esac
 fn pr_recovers_created_url_when_tea_does_not_print_it() {
     let repo = Repository::new();
     let bare = configure_test_forge_remote(&repo);
+    git(&repo.main, ["push", "origin", "main"]);
     let (fake_bin, capture, created) = fake_tea_without_created_url(&repo);
     let path = format!("{}:{}", fake_bin.display(), std::env::var("PATH").unwrap());
     let xdg = tempfile::tempdir().unwrap();
@@ -7947,15 +7982,8 @@ fn pr_explicit_base_is_previewed_and_created_by_both_providers() {
             git_output(&bare, ["for-each-ref", "--format=%(refname)", "refs/heads"]),
             "refs/heads/feature-a"
         );
-        let invocations = fs::read_to_string(&capture).unwrap();
-        assert!(!invocations.contains(create_args), "{invocations}");
-        if provider == "github" {
-            assert!(
-                invocations
-                    .contains("pr list --repo alice/project --head feature-b --base feature-a"),
-                "{invocations}"
-            );
-        }
+        assert!(stderr.contains("Base publication not checked"), "{stderr}");
+        assert!(!capture.exists(), "preview must not call the provider");
 
         let output = command().output().unwrap();
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -7964,6 +7992,13 @@ fn pr_explicit_base_is_previewed_and_created_by_both_providers() {
         assert!(stderr.contains(url), "{stderr}");
         let invocations = fs::read_to_string(&capture).unwrap();
         assert_eq!(invocations.matches(create_args).count(), 1, "{invocations}");
+        if provider == "github" {
+            assert!(
+                invocations
+                    .contains("pr list --repo alice/project --head feature-b --base feature-a"),
+                "{invocations}"
+            );
+        }
         assert_eq!(
             git_output(&bare, ["rev-parse", "refs/heads/feature-a"]),
             base_before
@@ -8082,6 +8117,257 @@ fn pr_uses_the_recorded_parent_and_reports_it_even_when_overridden() {
 }
 
 #[test]
+fn pr_rejects_a_deleted_remote_base_even_with_a_stale_tracking_ref() {
+    let repo = Repository::new();
+    let bare = configure_test_forge_remote(&repo);
+    git(&repo.main, ["branch", "stack/base"]);
+    git(&repo.main, ["push", "origin", "stack/base"]);
+    let tracking = git_output(&repo.main, ["rev-parse", "refs/remotes/origin/stack/base"]);
+    git(
+        &bare,
+        ["update-ref", "refs/tags/refs/heads/stack/base", &tracking],
+    );
+    git(
+        &bare,
+        [
+            "update-ref",
+            "refs/heads/nested/refs/heads/stack/base",
+            &tracking,
+        ],
+    );
+    git(&bare, ["update-ref", "-d", "refs/heads/stack/base"]);
+    let before = git_output(&bare, ["for-each-ref", "--format=%(refname) %(objectname)"]);
+    let (bin, capture, created) = fake_tea_without_created_url(&repo);
+    let trace = repo.temp.path().join("git-trace");
+
+    let output = Command::cargo_bin("pando")
+        .unwrap()
+        .args([
+            "pr",
+            "create",
+            "--output",
+            "json",
+            "--base",
+            "stack/base",
+            "--title",
+            "Stacked PR",
+            "--description",
+            "Use the exact branch.",
+        ])
+        .current_dir(&repo.linked)
+        .env("HOME", repo.temp.path())
+        .env("XDG_CONFIG_HOME", repo.temp.path())
+        .env(
+            "PATH",
+            format!("{}:{}", bin.display(), std::env::var("PATH").unwrap()),
+        )
+        .env("TEA_CAPTURE", &capture)
+        .env("TEA_CREATED", &created)
+        .env("TEA_BASE", "stack/base")
+        .env("GIT_TRACE", &trace)
+        .output()
+        .unwrap();
+
+    let response = assert_json_pure(&output);
+    assert_eq!(output.status.code(), Some(1), "{response}");
+    assert_eq!(
+        response["error"]["code"], "pr.base_unpublished",
+        "{response}"
+    );
+    assert_eq!(response["effects"], serde_json::json!([]));
+    assert!(!capture.exists());
+    let commands = fs::read_to_string(trace).unwrap();
+    assert_eq!(
+        commands.matches("built-in: git ls-remote").count(),
+        1,
+        "{commands}"
+    );
+    assert!(
+        !commands.contains("built-in: git push") && !commands.contains("built-in: git fetch"),
+        "{commands}"
+    );
+    assert_eq!(
+        git_output(&bare, ["for-each-ref", "--format=%(refname) %(objectname)"]),
+        before
+    );
+    assert_eq!(
+        git_output(&repo.main, ["rev-parse", "refs/remotes/origin/stack/base"]),
+        tracking
+    );
+}
+
+#[test]
+fn pr_base_lookup_failures_are_typed_bounded_and_prevent_publication() {
+    let repo = Repository::new();
+    let bare = configure_test_forge_remote(&repo);
+    git(&repo.main, ["push", "origin", "main"]);
+    let (bin, capture, created) = fake_tea_without_created_url(&repo);
+    let trace = repo.temp.path().join("git-trace");
+
+    for (mode, detail) in [
+        ("fail", "fixture transport unavailable"),
+        ("overflow", "stderr exceeded the 65536-byte limit"),
+        ("stall", "did not finish within"),
+    ] {
+        let output = assert_cmd::Command::from_std(Command::cargo_bin("pando").unwrap())
+            .args([
+                "pr",
+                "create",
+                "--output",
+                "json",
+                "--title",
+                "Topic",
+                "--description",
+                "Body",
+            ])
+            .current_dir(&repo.linked)
+            .env("HOME", repo.temp.path())
+            .env("XDG_CONFIG_HOME", repo.temp.path())
+            .env(
+                "PATH",
+                format!("{}:{}", bin.display(), std::env::var("PATH").unwrap()),
+            )
+            .env("TEA_CAPTURE", &capture)
+            .env("TEA_CREATED", &created)
+            .env("GIT_TRACE", &trace)
+            .env("FIXTURE_LOOKUP", mode)
+            .timeout(Duration::from_secs(25))
+            .output()
+            .unwrap();
+        let response = assert_json_pure(&output);
+        assert_eq!(output.status.code(), Some(1), "{mode}: {response}");
+        assert_eq!(
+            response["error"]["code"], "pr.base_verification_failed",
+            "{response}"
+        );
+        assert_eq!(response["effects"], serde_json::json!([]));
+        assert_eq!(response["diagnostics"][0]["source"], "git.ls_remote");
+        let message = response["diagnostics"][0]["content"].as_str().unwrap();
+        assert!(
+            message.contains(detail) && message.len() < 1024,
+            "{mode}: {message}"
+        );
+    }
+    assert!(!capture.exists());
+    let commands = fs::read_to_string(trace).unwrap();
+    assert_eq!(
+        commands.matches("built-in: git ls-remote").count(),
+        3,
+        "{commands}"
+    );
+    assert!(
+        !commands.contains("built-in: git push") && !commands.contains("built-in: git fetch"),
+        "{commands}"
+    );
+    assert_eq!(
+        git_output(&bare, ["for-each-ref", "--format=%(refname)", "refs/heads"]),
+        "refs/heads/main"
+    );
+    assert!(!git_output(&repo.main, ["config", "--list"]).contains("branch.feature.remote="));
+}
+
+#[test]
+fn pr_checks_the_base_fetch_repository_and_publishes_the_head_to_its_push_repository() {
+    let repo = Repository::new();
+    let base = configure_test_forge_remote(&repo);
+    let fork = repo.temp.path().join("fork.git");
+    git(repo.temp.path(), ["init", "--bare", "fork.git"]);
+    let base_url = "git@github.com:alice/project.git";
+    let fork_url = "git@github.com:bob/fork.git";
+    git(&repo.main, ["remote", "set-url", "origin", base_url]);
+    git(&repo.main, ["config", "remote.origin.pushurl", fork_url]);
+    git(&repo.main, ["push", "origin", "main"]);
+    git(&repo.main, ["remote", "add", "fork", fork_url]);
+    let fork_main = git_output(&fork, ["rev-parse", "refs/heads/main"]);
+    let (bin, capture) = fake_gh(&repo);
+    let trace = repo.temp.path().join("git-trace");
+    let run = |remote: Option<&str>| {
+        let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
+        json_command_with_env(
+            &repo.linked,
+            &["pr", "create", "--input-output", "json"],
+            Some(
+                &serde_json::json!({"schema_version": 1, "input": {"title": "Topic", "description": "Body", "remote": remote}}),
+            ),
+            &[
+                ("HOME", repo.temp.path()),
+                ("XDG_CONFIG_HOME", repo.temp.path()),
+                ("PATH", Path::new(&path)),
+                ("GH_CAPTURE", &capture),
+                ("GIT_TRACE", &trace),
+            ],
+        )
+    };
+
+    // The base exists at origin's push URL and the explicitly selected fork,
+    // but neither can substitute for the base's upstream fetch repository.
+    for remote in [None, Some("fork")] {
+        let output = run(remote);
+        let response = assert_json_pure(&output);
+        assert_eq!(output.status.code(), Some(1), "{response}");
+        assert_eq!(
+            response["error"]["code"], "pr.base_unpublished",
+            "{response}"
+        );
+        assert!(
+            response["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("push URL differs")
+        );
+        assert_eq!(response["effects"], serde_json::json!([]));
+    }
+    assert!(!capture.exists());
+    assert_eq!(git_output(&base, ["for-each-ref", "refs/heads"]), "");
+    assert_eq!(
+        git_output(&fork, ["for-each-ref", "--format=%(refname)", "refs/heads"]),
+        "refs/heads/main"
+    );
+
+    git(&repo.main, ["push", base_url, "main"]);
+    let output = run(None);
+    let response = assert_json_pure(&output);
+    assert!(output.status.success(), "{response}");
+    assert_eq!(response["result"]["base_repository"], "alice/project");
+    assert_eq!(response["result"]["base_branch"], "main");
+    assert_eq!(response["result"]["base_source"], "fallback");
+    assert_eq!(response["result"]["head_repository"], "bob");
+    assert!(
+        fs::read_to_string(capture)
+            .unwrap()
+            .contains("pr create --repo alice/project --base main --head bob:feature")
+    );
+    let commands = fs::read_to_string(trace).unwrap();
+    assert_eq!(
+        commands.matches("built-in: git ls-remote").count(),
+        3,
+        "{commands}"
+    );
+    assert_eq!(
+        commands.matches("built-in: git push").count(),
+        1,
+        "{commands}"
+    );
+    assert!(
+        commands.rfind("built-in: git ls-remote") < commands.find("built-in: git push"),
+        "{commands}"
+    );
+    assert!(!commands.contains("built-in: git fetch"), "{commands}");
+    assert_eq!(
+        git_output(&base, ["for-each-ref", "--format=%(refname)", "refs/heads"]),
+        "refs/heads/main"
+    );
+    assert_eq!(
+        git_output(&fork, ["rev-parse", "refs/heads/main"]),
+        fork_main
+    );
+    assert_eq!(
+        git_output(&fork, ["rev-parse", "refs/heads/feature"]),
+        git_output(&repo.linked, ["rev-parse", "HEAD"])
+    );
+}
+
+#[test]
 fn pr_rejects_unpublished_unknown_and_same_as_head_bases_before_publication() {
     let repo = Repository::new();
     let bare = configure_test_forge_remote(&repo);
@@ -8108,7 +8394,7 @@ fn pr_rejects_unpublished_unknown_and_same_as_head_bases_before_publication() {
         (
             "local-only",
             "pr.base_unpublished",
-            "git push -- 'origin' 'local-only'",
+            "git push -- 'origin' 'refs/heads/local-only:refs/heads/local-only'",
         ),
         ("other-only", "pr.base_unpublished", "origin"),
         ("unknown", "pr.invalid_base", "unknown"),
@@ -8137,7 +8423,7 @@ fn pr_rejects_unpublished_unknown_and_same_as_head_bases_before_publication() {
             .env("TEA_CAPTURE", &capture)
             .env("TEA_CREATED", &created)
             .env("GIT_TRACE", &trace)
-            .env("GIT_ALLOW_PROTOCOL", "file")
+            .env("GIT_ALLOW_PROTOCOL", "ssh")
             .output()
             .unwrap();
         assert_eq!(output.status.code(), Some(1), "{base}");
@@ -8194,7 +8480,7 @@ fn pr_requires_the_requested_base_on_its_upstream_remote_before_publishing_head(
                 ("TEA_CREATED", &created),
                 ("TEA_BASE", Path::new("stack/base")),
                 ("GIT_TRACE", &trace),
-                ("GIT_ALLOW_PROTOCOL", Path::new("file")),
+                ("GIT_ALLOW_PROTOCOL", Path::new("ssh")),
             ],
         )
     };
@@ -8208,7 +8494,7 @@ fn pr_requires_the_requested_base_on_its_upstream_remote_before_publishing_head(
             value["error"]["message"]
                 .as_str()
                 .unwrap()
-                .contains("git push -- 'origin' 'stack/base'")
+                .contains("git push -- 'origin' 'refs/heads/stack/base:refs/heads/stack/base'")
         );
         assert_eq!(value["effects"], serde_json::json!([]));
         assert!(!capture.exists());
@@ -8269,14 +8555,24 @@ fn pr_requires_the_requested_base_on_its_upstream_remote_before_publishing_head(
 }
 
 #[test]
-fn pr_requires_unambiguous_fetch_mapping_for_a_base_without_upstream() {
+fn pr_accepts_a_published_base_excluded_by_the_fetch_refspec() {
     let repo = Repository::new();
     let bare = configure_test_forge_remote(&repo);
     git(&repo.main, ["push", "origin", "main"]);
     git(&repo.main, ["branch", "stack/base"]);
+    git(&repo.main, ["push", "origin", "stack/base"]);
     git(
         &repo.main,
-        ["update-ref", "refs/remotes/origin/stack/base", "main"],
+        [
+            "config",
+            "--add",
+            "remote.origin.fetch",
+            "^refs/heads/stack/*",
+        ],
+    );
+    git(
+        &repo.main,
+        ["update-ref", "-d", "refs/remotes/origin/stack/base"],
     );
     let (fake_bin, capture, created) = fake_tea_without_created_url(&repo);
     let path = format!("{}:{}", fake_bin.display(), std::env::var("PATH").unwrap());
@@ -8285,7 +8581,7 @@ fn pr_requires_unambiguous_fetch_mapping_for_a_base_without_upstream() {
         "schema_version": 1,
         "input": {"base": "stack/base", "title": "Stacked", "description": "Stacked PR"}
     });
-    let run = || {
+    let output = {
         json_command_with_env(
             &repo.linked,
             &["pr", "create", "--input-output", "json"],
@@ -8298,69 +8594,24 @@ fn pr_requires_unambiguous_fetch_mapping_for_a_base_without_upstream() {
                 ("TEA_CREATED", &created),
                 ("TEA_BASE", Path::new("stack/base")),
                 ("GIT_TRACE", &trace),
-                ("GIT_ALLOW_PROTOCOL", Path::new("file")),
+                ("GIT_ALLOW_PROTOCOL", Path::new("ssh")),
             ],
         )
     };
-    let set_fetch = |mappings: &[&str]| {
-        git(&repo.main, ["config", "--unset-all", "remote.origin.fetch"]);
-        for mapping in mappings {
-            git(
-                &repo.main,
-                ["config", "--add", "remote.origin.fetch", mapping],
-            );
-        }
-    };
-    let default = "+refs/heads/*:refs/remotes/origin/*";
-    let conflicting = "+refs/heads/main:refs/remotes/origin/stack/base";
-    let alias = "+refs/heads/stack/base:refs/remotes/origin/alias/base";
-    for mappings in [
-        &[conflicting][..],
-        &[default, "^refs/heads/stack/base"],
-        &[default, "^refs/heads/stack/*"],
-        &[default, conflicting],
-        &[default, "+refs/heads/main:remotes/origin/stack/base"],
-        &[default, alias],
-    ] {
-        set_fetch(mappings);
-        let output = run();
-        let response = assert_json_pure(&output);
-        assert_eq!(output.status.code(), Some(1), "{mappings:?}: {response}");
-        assert_eq!(
-            response["error"]["code"], "pr.base_unpublished",
-            "{response}"
-        );
-        assert_eq!(response["effects"], serde_json::json!([]));
-        assert!(!capture.exists());
-    }
-    let commands = fs::read_to_string(&trace).unwrap();
-    assert!(
-        !commands.contains("built-in: git push") && !commands.contains("built-in: git fetch"),
-        "{commands}"
-    );
-    assert_eq!(
-        git_output(&bare, ["for-each-ref", "--format=%(refname)", "refs/heads"]),
-        "refs/heads/main"
-    );
-
-    // A real mapped tracking ref can live at a nonconventional name; the base
-    // passed to the forge must still be the remote branch name.
-    set_fetch(&[
-        "+refs/heads/stack/*:refs/remotes/origin/alias/*",
-        "+refs/heads/stack/base:remotes/origin/alias/base",
-        "+refs/heads/stack/other:refs/remotes/origin/alias/base",
-        "^refs/heads/stack/other",
-    ]);
-    git(&repo.main, ["push", "origin", "stack/base"]);
-    git(&repo.main, ["branch", "-d", "stack/base"]);
-    git(
-        &repo.main,
-        ["update-ref", "-d", "refs/remotes/origin/stack/base"],
-    );
-    let output = run();
     let response = assert_json_pure(&output);
     assert!(output.status.success(), "{response}");
     assert_eq!(response["result"]["base_branch"], "stack/base");
+    let commands = fs::read_to_string(trace).unwrap();
+    assert_eq!(
+        commands.matches("built-in: git ls-remote").count(),
+        1,
+        "{commands}"
+    );
+    assert!(!commands.contains("built-in: git fetch"), "{commands}");
+    assert_eq!(
+        git_output(&bare, ["for-each-ref", "--format=%(refname)", "refs/heads"]),
+        "refs/heads/feature\nrefs/heads/main\nrefs/heads/stack/base"
+    );
     assert!(
         fs::read_to_string(capture)
             .unwrap()
@@ -8406,7 +8657,7 @@ fn pr_uses_the_full_upstream_remote_name_for_both_base_and_head() {
             ("TEA_CAPTURE", &capture),
             ("TEA_CREATED", &created),
             ("TEA_BASE", Path::new("stack/base")),
-            ("GIT_ALLOW_PROTOCOL", Path::new("file")),
+            ("GIT_ALLOW_PROTOCOL", Path::new("ssh")),
         ],
     );
     let value = assert_json_pure(&output);
@@ -8439,6 +8690,8 @@ fn pr_uses_the_full_upstream_remote_name_for_both_base_and_head() {
 fn pr_json_preview_reports_base_source_and_uses_head_remote_for_untracked_base() {
     let repo = Repository::new();
     let bare = configure_test_forge_remote(&repo);
+    let fork = repo.temp.path().join("fork.git");
+    git(repo.temp.path(), ["init", "--bare", "fork.git"]);
     git(
         &repo.main,
         [
@@ -8448,12 +8701,10 @@ fn pr_json_preview_reports_base_source_and_uses_head_remote_for_untracked_base()
             "ssh://git@forge.example/bob/fork.git",
         ],
     );
-    git(
-        &repo.main,
-        ["config", "remote.fork.pushurl", bare.to_str().unwrap()],
-    );
     git(&repo.main, ["branch", "feature-a"]);
-    git(&repo.main, ["push", "fork", "feature-a"]);
+    // Neither repository has the base: dry runs are offline, not a promise
+    // of successful publication. A dirty topic must not prompt or mutate.
+    fs::write(repo.linked.join("dirty.txt"), "dirty\n").unwrap();
     let (fake_bin, capture, created) = fake_tea_without_created_url(&repo);
     let path = format!("{}:{}", fake_bin.display(), std::env::var("PATH").unwrap());
     let xdg = tempfile::tempdir().unwrap();
@@ -8465,6 +8716,7 @@ fn pr_json_preview_reports_base_source_and_uses_head_remote_for_untracked_base()
     git(&repo.linked, ["add", ".pando.yaml"]);
     git(&repo.linked, ["commit", "-m", "configure shared target"]);
     write_ignored_local_config(&repo, config);
+    let trace = repo.temp.path().join("git-trace");
 
     for source in ["argument", "local", "shared", "global", "fallback"] {
         let mut input = serde_json::json!({
@@ -8487,11 +8739,14 @@ fn pr_json_preview_reports_base_source_and_uses_head_remote_for_untracked_base()
                 ("PATH", Path::new(&path)),
                 ("TEA_CAPTURE", &capture),
                 ("TEA_CREATED", &created),
+                ("GIT_TRACE", &trace),
+                ("GIT_ALLOW_PROTOCOL", Path::new("")),
             ],
         );
         let response = assert_json_pure(&output);
         assert!(output.status.success(), "{response}");
         assert_eq!(response["request_id"], source);
+        assert_eq!(response["result"]["base_publication_checked"], false);
         assert_eq!(response["result"]["base_source"], source);
         assert_eq!(response["result"]["base_branch"], expected_branch);
         assert_eq!(response["result"]["base_repository"], base_repository);
@@ -8508,17 +8763,32 @@ fn pr_json_preview_reports_base_source_and_uses_head_remote_for_untracked_base()
             _ => {}
         }
     }
-    assert!(!created.exists());
-    assert_eq!(
-        git_output(&bare, ["for-each-ref", "--format=%(refname)", "refs/heads"]),
-        "refs/heads/feature-a"
-    );
+    assert!(!capture.exists() && !created.exists());
+    let commands = fs::read_to_string(trace).unwrap();
+    for command in ["ls-remote", "push", "fetch"] {
+        assert!(
+            !commands.contains(&format!("built-in: git {command}")),
+            "{commands}"
+        );
+    }
+    assert!(repo.linked.join("dirty.txt").is_file());
+    for remote in [&bare, &fork] {
+        assert_eq!(git_output(remote, ["for-each-ref", "refs/heads"]), "");
+    }
 }
 
 #[test]
 fn pr_remote_only_base_supports_generated_metadata() {
     let repo = Repository::new();
     let bare = configure_test_forge_remote(&repo);
+    git(
+        &repo.main,
+        [
+            "config",
+            "remote.origin.fetch",
+            "+refs/heads/feature-a:refs/remotes/origin/custom/base",
+        ],
+    );
     git(&repo.main, ["branch", "feature-a"]);
     git(&repo.main, ["push", "origin", "feature-a"]);
     git(&repo.main, ["branch", "-D", "feature-a"]);
@@ -8583,6 +8853,7 @@ fn pr_remote_only_base_supports_generated_metadata() {
 fn pr_provider_failure_reports_completed_push_and_bounded_diagnostic() {
     let repo = Repository::new();
     let bare = configure_test_forge_remote(&repo);
+    git(&repo.main, ["push", "origin", "main"]);
     let (fake_bin, capture, created) = fake_tea_without_created_url(&repo);
     let path = format!("{}:{}", fake_bin.display(), std::env::var("PATH").unwrap());
     let xdg = tempfile::tempdir().unwrap();

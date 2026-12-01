@@ -3545,6 +3545,7 @@
         "pr.invalid_base",
         "pr.parent_unavailable",
         "pr.base_unpublished",
+        "pr.base_verification_failed",
         "provider.unauthenticated",
         "provider.preflight_failed",
         "pr.already_exists",
@@ -3582,6 +3583,7 @@
               },
               "dry_run": {
                 "default": false,
+                "description": "Preview offline without checking base publication or contacting the forge.",
                 "type": "boolean"
               },
               "remote": {
@@ -3820,6 +3822,10 @@
               "base_branch": {
                 "type": "string"
               },
+              "base_publication_checked": {
+                "description": "False: previews do not contact the remote to check base publication.",
+                "type": "boolean"
+              },
               "base_repository": {
                 "type": "string"
               },
@@ -3859,6 +3865,7 @@
               "base_repository",
               "base_branch",
               "base_source",
+              "base_publication_checked",
               "head_repository",
               "head_branch",
               "remote",

@@ -165,6 +165,7 @@ enum PrCommand {
         description_file: Option<String>,
         #[arg(long, value_enum, default_value_t)]
         status: pr::Status,
+        /// Preview offline without checking base publication or contacting the forge.
         #[arg(long)]
         dry_run: bool,
         /// Select the remote that owns the pull request head.

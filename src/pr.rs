@@ -43,6 +43,7 @@ pub struct Request {
     pub description_file: Option<String>,
     #[serde(default)]
     pub status: Status,
+    /// Preview offline without checking base publication or contacting the forge.
     #[serde(default)]
     pub dry_run: bool,
     #[serde(default)]
@@ -63,6 +64,7 @@ pub(crate) const ERRORS: &[&str] = &[
     "pr.invalid_base",
     "pr.parent_unavailable",
     "pr.base_unpublished",
+    "pr.base_verification_failed",
     "provider.unauthenticated",
     "provider.preflight_failed",
     "pr.already_exists",
@@ -81,6 +83,8 @@ pub(crate) enum PrResult {
         base_repository: String,
         base_branch: String,
         base_source: TargetSource,
+        /// False: previews do not contact the remote to check base publication.
+        base_publication_checked: bool,
         #[serde(skip_serializing_if = "Option::is_none")]
         parent_branch: Option<String>,
         head_repository: String,
@@ -351,6 +355,7 @@ fn execute(
         base_url,
         head_url,
         base_commit,
+        base_push_matches,
     } = match snapshot.pull_request_repositories(&base_selection, &push_plan) {
         Ok(repositories) => repositories,
         Err(error) => return Ok(base_failure(error)),
@@ -376,6 +381,72 @@ fn execute(
             "non-interactive creation requires --force",
         );
     }
+    if title
+        .as_deref()
+        .is_some_and(|title| title.trim().is_empty())
+    {
+        bail!("PR title cannot be empty");
+    }
+    let push_effect = json!({
+        "action": "git.push",
+        "remote": push_plan.remote,
+        "branch": push_plan.branch,
+        "set_upstream": push_plan.set_upstream,
+        "attempted": !dry,
+        "completed": false,
+    });
+    if dry {
+        return Ok(PrOutcome {
+            result: Ok(PrResult::DryRun {
+                provider: provider_name.into(),
+                base_repository: base_repo,
+                base_branch: base.clone(),
+                base_source,
+                base_publication_checked: false,
+                parent_branch: snapshot.parent_branch(&head).map(str::to_owned),
+                head_repository: head_owner,
+                head_branch: head.clone(),
+                remote: push_plan.remote,
+                draft: status == Status::Draft,
+                push: push_effect,
+            }),
+            context: PrContext {
+                base: Some(base),
+                head: Some(head),
+                dirty: None,
+            },
+            effects: vec![
+                effect("git.push", false, false, None),
+                effect("provider.create", false, false, None),
+            ],
+            diagnostics: Vec::new(),
+            recovery: Vec::new(),
+        });
+    }
+    if let Some(outcome) = check_base_publication(
+        &repo.current().path,
+        &base,
+        &head,
+        &base_remote,
+        base_push_matches,
+        json_mode,
+    ) {
+        return Ok(outcome);
+    }
+    let metadata_base = if metadata_required {
+        let Some(commit) = base_commit else {
+            return fail(
+                json_mode,
+                "pr.generator_unavailable",
+                &format!(
+                    "cannot generate PR metadata without a local commit for base {base:?}; provide both --title and --description or fetch that branch yourself"
+                ),
+            );
+        };
+        Some(commit)
+    } else {
+        None
+    };
     if let Err(error) = resolved_provider.adapter.ensure_ready(&repo.current().path) {
         return fail(json_mode, "provider.unauthenticated", &format!("{error:#}"));
     }
@@ -457,7 +528,7 @@ fn execute(
             }
         }
     }
-    if metadata_required && !dry {
+    if let Some(base_commit) = metadata_base {
         let (generated_title, generated_body) = match generate_metadata(
             &repo,
             &config,
@@ -498,7 +569,7 @@ fn execute(
     if title.trim().is_empty() {
         bail!("PR title cannot be empty");
     }
-    if !force && !dry && !json_mode {
+    if !force && !json_mode {
         let (updated_title, updated_body) = review_metadata(
             title,
             body,
@@ -511,41 +582,6 @@ fn execute(
         )?;
         title = updated_title;
         body = updated_body;
-    }
-    let push_effect = json!({
-        "action": "git.push",
-        "remote": push_plan.remote,
-        "branch": push_plan.branch,
-        "set_upstream": push_plan.set_upstream,
-        "attempted": !dry,
-        "completed": false,
-    });
-    if dry {
-        return Ok(PrOutcome {
-            result: Ok(PrResult::DryRun {
-                provider: provider_name.into(),
-                base_repository: base_repo,
-                base_branch: base.clone(),
-                base_source,
-                parent_branch: snapshot.parent_branch(&head).map(str::to_owned),
-                head_repository: head_owner,
-                head_branch: head.clone(),
-                remote: push_plan.remote,
-                draft: status == Status::Draft,
-                push: push_effect,
-            }),
-            context: PrContext {
-                base: Some(base),
-                head: Some(head),
-                dirty: None,
-            },
-            effects: vec![
-                effect("git.push", false, false, None),
-                effect("provider.create", false, false, None),
-            ],
-            diagnostics: Vec::new(),
-            recovery: Vec::new(),
-        });
     }
     let push = crate::ui::run_timed(
         !json_mode,
@@ -638,6 +674,62 @@ fn execute(
         recovery: Vec::new(),
     })
 }
+fn check_base_publication(
+    cwd: &Path,
+    base: &str,
+    head: &str,
+    remote: &str,
+    push_matches: bool,
+    json_mode: bool,
+) -> Option<PrOutcome> {
+    let check = crate::ui::run_timed(
+        !json_mode,
+        "Checking pull request base publication...",
+        "Checked pull request base publication",
+        "Could not check pull request base publication",
+        |_| crate::git::RemoteRefObservation::new(cwd).branch(remote, base),
+    );
+    let context = PrContext {
+        base: Some(base.into()),
+        head: Some(head.into()),
+        dirty: None,
+    };
+    match check {
+        Ok(crate::git::RemoteBranch::Present) => None,
+        Ok(crate::git::RemoteBranch::Missing) => {
+            let guidance = if push_matches {
+                let reference = format!("refs/heads/{base}");
+                format!(
+                    "if you have the branch locally, publish it with `git push -- {} {}`",
+                    crate::protocol::shell_quote(remote),
+                    crate::protocol::shell_quote(&format!("{reference}:{reference}")),
+                )
+            } else {
+                "publish the branch to the selected base repository yourself (a push URL differs from the fetch URL)".into()
+            };
+            Some(failure(
+                "pr.base_unpublished",
+                &format!(
+                    "remote {remote:?} does not advertise pull request base {base:?}; {guidance}, or select a published base"
+                ),
+                context,
+            ))
+        }
+        Err(error) => {
+            let detail = format!("{error:#}");
+            let mut outcome = failure(
+                "pr.base_verification_failed",
+                &format!(
+                    "could not verify pull request base {base:?} on remote {remote:?}: {detail}"
+                ),
+                context,
+            );
+            outcome.diagnostics = diagnostic("git.ls_remote", &detail);
+            Some(outcome)
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn generate_metadata(
     repo: &crate::git::Repository,
@@ -992,7 +1084,7 @@ fn render_outcome(outcome: PrOutcome, json_mode: bool, request_id: Option<String
                     format!(" Recorded parent: {branch:?}.")
                 });
             crate::ui::finish(crate::ui::success_style().apply_to(format!(
-                "Pull request dry-run complete. Base: {base_repository}:{base_branch} ({source}).{parent}"
+                "Pull request dry-run complete. Base: {base_repository}:{base_branch} ({source}). Base publication not checked.{parent}"
             )))
         }
         Err(error) => bail!("{}: {}", error.code, error.message),
@@ -1101,14 +1193,6 @@ fn base_failure(error: PullRequestBaseError) -> PrOutcome {
             "pr.invalid_base",
             format!(
                 "pull request base {branch:?} is neither a local nor a fetched remote-tracking branch"
-            ),
-        ),
-        PullRequestBaseError::Unpublished { branch, remote } => (
-            "pr.base_unpublished",
-            format!(
-                "pull request base {branch:?} has no unambiguously mapped fetched tracking ref on remote {remote:?}; check the remote's fetch refspecs, publish the base there with `git push -- {} {}`, or configure its upstream on another remote where that branch is published",
-                crate::protocol::shell_quote(&remote),
-                crate::protocol::shell_quote(&branch),
             ),
         ),
         PullRequestBaseError::RemoteUnavailable(error) => {

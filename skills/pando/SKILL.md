@@ -263,11 +263,13 @@ Set `input.base` (`--base <branch>` in human mode) to override the recorded
 parent or configured target. A dry run reports `base_branch`, `base_source`,
 and `parent_branch` if recorded. `pr.parent_unavailable` requires an
 explicit base or a repaired or unset record.
-The base repository comes from the base branch's upstream remote, or from the
-head remote if there is no remote upstream. Before pushing the head, Pando
-requires that remote's fetch refspecs to map the exact base unambiguously to an
-existing tracking ref. Pando never pushes or fetches the base. See the [PR reference](references/commands/pr.md) for typed errors and
-head remote selection, including `input.remote` for publishing to a fork.
+The base repository comes from the fetch URL of the base branch's upstream
+remote, or of the head remote if the base has no remote upstream. The head
+repository comes from its push URL. A real run checks the exact remote branch
+before publishing the head; local tracking refs do not prove publication.
+Dry runs make no Git or forge network calls and report
+`base_publication_checked: false`. See the [PR reference](references/commands/pr.md)
+for typed failures and `input.remote` for publishing to a fork.
 
 `pr.provider` defaults to `auto`: github.com uses `gh`, while another host uses
 `tea` when `tea login list --output json` has a matching Gitea or Forgejo login.

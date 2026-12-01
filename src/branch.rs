@@ -9,7 +9,7 @@ use crate::{
     config::GenerationSource,
     git::{
         self, BaseRef, BranchParent, BranchUpstream, HistoryObservation, NewBranchBase, PushPlan,
-        RemoteFetchMappings, Repository, StartOrigin,
+        RemoteFetchMappings, RemoteUrls, Repository, StartOrigin,
     },
     protocol, worktree_for_branch,
 };
@@ -40,7 +40,7 @@ pub(crate) struct Snapshot<'repository> {
     head_commit: String,
     origin_head: Option<String>,
     remotes: Vec<String>,
-    remote_urls: HashMap<String, String>,
+    remote_urls: HashMap<String, RemoteUrls>,
     upstreams: HashMap<String, BranchUpstream>,
     parents: HashMap<String, BranchParent>,
 }
@@ -259,36 +259,31 @@ impl<'repository> Snapshot<'repository> {
         if branch == head {
             return Err(PullRequestBaseError::SameAsHead);
         }
-        let mappings = RemoteFetchMappings::observe(&self.repository.current().path)
-            .map_err(PullRequestBaseError::RemoteUnavailable)?;
-        let published: HashMap<_, _> = self
-            .remotes
-            .iter()
-            .filter_map(|remote| {
-                let tracking = mappings.tracking_branch(remote, branch)?;
-                self.remote_commit(&tracking)?;
-                Some((remote.clone(), tracking))
-            })
-            .collect();
-        // Keep the distinction between an unknown name and a known local or
-        // conventional tracking name which lacks publication proof.
-        if self.local_commit(branch).is_none()
-            && published.is_empty()
-            && !self
+        let mut tracking = HashMap::new();
+        if self.local_commit(branch).is_none() {
+            let mappings = RemoteFetchMappings::observe(&self.repository.current().path)
+                .map_err(PullRequestBaseError::RemoteUnavailable)?;
+            tracking = self
                 .remotes
                 .iter()
-                .any(|remote| self.remote_commit(&format!("{remote}/{branch}")).is_some())
-        {
-            return Err(PullRequestBaseError::Unknown(selection.branch));
+                .filter_map(|remote| {
+                    let reference = mappings.tracking_branch(remote, branch)?;
+                    self.remote_commit(&reference)?;
+                    Some((remote.clone(), reference))
+                })
+                .collect();
+            if tracking.is_empty() && !self.remotes_by_branch.contains_key(branch) {
+                return Err(PullRequestBaseError::Unknown(selection.branch));
+            }
         }
         Ok(PullRequestBase {
             selection,
-            published,
+            tracking,
         })
     }
 
-    /// The upstream can select a repository, but only the requested branch
-    /// on that repository can satisfy the publication preflight.
+    /// Selects repositories offline. Tracking refs can provide a local commit
+    /// for metadata generation, but cannot say what the base server advertises.
     pub(crate) fn pull_request_repositories(
         &self,
         base: &PullRequestBase,
@@ -296,25 +291,28 @@ impl<'repository> Snapshot<'repository> {
     ) -> Result<PullRequestRepositories<'_>, PullRequestBaseError> {
         let branch = &base.selection.branch;
         let remote = self.remote_upstream(branch).unwrap_or(&head_push.remote);
-        let base_url = self
-            .remote_url(remote)
+        let base_urls = self.remote_urls.get(remote);
+        let base_url = base_urls
+            .and_then(|urls| urls.fetch.as_deref())
+            .with_context(|| format!("remote {remote:?} has no fetch URL"))
             .map_err(PullRequestBaseError::RemoteUnavailable)?;
         let head_url = self
-            .remote_url(&head_push.remote)
+            .remote_urls
+            .get(&head_push.remote)
+            .and_then(|urls| urls.push.first().map(String::as_str))
+            .with_context(|| format!("remote {:?} has no push URL", head_push.remote))
             .map_err(PullRequestBaseError::RemoteUnavailable)?;
-        let published = base
-            .published
-            .get(remote)
-            .and_then(|tracking| self.remote_commit(tracking))
-            .ok_or_else(|| PullRequestBaseError::Unpublished {
-                branch: branch.clone(),
-                remote: remote.to_owned(),
-            })?;
+        let base_commit = self
+            .local_commit(branch)
+            .or_else(|| self.remote_commit(base.tracking.get(remote)?));
         Ok(PullRequestRepositories {
             base_remote: remote.to_owned(),
             base_url,
             head_url,
-            base_commit: self.local_commit(branch).unwrap_or(published),
+            base_commit,
+            base_push_matches: base_urls.is_some_and(|urls| {
+                !urls.push.is_empty() && urls.push.iter().all(|url| url == base_url)
+            }),
         })
     }
 
@@ -323,13 +321,6 @@ impl<'repository> Snapshot<'repository> {
             BranchUpstream::Remote(upstream) => Some(upstream),
             BranchUpstream::Local => None,
         }
-    }
-
-    fn remote_url(&self, remote: &str) -> Result<&str> {
-        self.remote_urls
-            .get(remote)
-            .map(String::as_str)
-            .with_context(|| format!("remote {remote:?} does not exist"))
     }
 
     /// Resolves publication without prompting or mutating Git state.
@@ -557,20 +548,20 @@ pub(crate) enum PullRequestBaseError {
     Target(TargetError),
     SameAsHead,
     Unknown(String),
-    Unpublished { branch: String, remote: String },
     RemoteUnavailable(anyhow::Error),
 }
 
 pub(crate) struct PullRequestBase {
     pub(crate) selection: TargetSelection,
-    published: HashMap<String, String>,
+    tracking: HashMap<String, String>,
 }
 
 pub(crate) struct PullRequestRepositories<'a> {
     pub(crate) base_remote: String,
     pub(crate) base_url: &'a str,
     pub(crate) head_url: &'a str,
-    pub(crate) base_commit: &'a str,
+    pub(crate) base_commit: Option<&'a str>,
+    pub(crate) base_push_matches: bool,
 }
 
 /// Selected target name and its source, shared by merge and pull requests.
