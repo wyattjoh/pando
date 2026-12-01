@@ -265,6 +265,7 @@ struct Plan {
     description: Option<String>,
     /// The `.worktreeinclude` file to copy from, when enabled and present.
     include_file: Option<PathBuf>,
+    registered_worktrees: Vec<PathBuf>,
     fetch: FetchIntent,
     dry_run: bool,
 }
@@ -2131,6 +2132,7 @@ fn registered_plan(
         config: None,
         description,
         include_file: None,
+        registered_worktrees: Vec::new(),
         fetch,
         dry_run,
     }))
@@ -2296,6 +2298,11 @@ fn plan(
         config: Some(config),
         description,
         include_file,
+        registered_worktrees: repository
+            .worktrees
+            .iter()
+            .map(|worktree| worktree.path.clone())
+            .collect(),
         fetch,
         dry_run,
     };
@@ -2550,7 +2557,12 @@ fn execute(
         let source = include_file
             .parent()
             .expect("the include file lives in its source worktree");
-        match include::copy(source, &plan.destination, include_file) {
+        match include::copy(
+            source,
+            &plan.destination,
+            include_file,
+            &plan.registered_worktrees,
+        ) {
             Ok(report) => {
                 effects[index].completed = true;
                 if let Some(details) = effects[index]
@@ -2570,6 +2582,16 @@ fn execute(
                         ),
                     );
                     details.insert("skipped".into(), json!(report.skipped));
+                    details.insert(
+                        "absolute_path_warnings".into(),
+                        json!(
+                            report
+                                .absolute_path_warnings
+                                .iter()
+                                .map(|path| crate::protocol::BytePath::path(path))
+                                .collect::<Vec<_>>()
+                        ),
+                    );
                 }
                 if report.copied > 0 {
                     observations.emit(setup::Observation::IncludedFilesCopied(report.copied));
@@ -2579,12 +2601,17 @@ fn execute(
                         report.cloned.clone(),
                     ));
                 }
+                if !report.absolute_path_warnings.is_empty() {
+                    observations.emit(setup::Observation::IncludedAbsolutePathWarnings(
+                        report.absolute_path_warnings.clone(),
+                    ));
+                }
                 if !report.skipped.is_empty() {
                     observations.emit(setup::Observation::IncludedDirectoriesSkipped(
                         report
                             .skipped
                             .iter()
-                            .map(|item| item.path.display().to_owned())
+                            .map(|item| format!("{} ({})", item.path.display(), item.reason))
                             .collect(),
                     ));
                 }
@@ -2729,7 +2756,7 @@ fn planned_effects(plan: &Plan) -> Vec<Effect> {
             action: "copy_included_files".into(),
             attempted: false,
             completed: false,
-            details: Some(json!({"include_file":crate::protocol::BytePath::path(include_file),"copied":null,"cloned":null,"skipped":null})),
+            details: Some(json!({"include_file":crate::protocol::BytePath::path(include_file),"copied":null,"cloned":null,"skipped":null,"absolute_path_warnings":null})),
         });
     }
     effects

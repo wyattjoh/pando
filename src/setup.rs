@@ -39,6 +39,7 @@ pub(crate) enum Observation {
     IncludedFilesCopied(usize),
     IncludedDirectoriesCloned(Vec<PathBuf>),
     IncludedDirectoriesSkipped(Vec<String>),
+    IncludedAbsolutePathWarnings(Vec<PathBuf>),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -92,9 +93,17 @@ impl Observations {
                         .join(", "),
                     crate::include::FILE_NAME
                 )),
-                Observation::IncludedDirectoriesSkipped(paths) => ui::info(format!(
-                    "Skipped cloning {} (unsupported)",
-                    paths.join(", ")
+                Observation::IncludedDirectoriesSkipped(paths) => {
+                    ui::warning(format!("Skipped cloning {}", paths.join(", ")))
+                }
+
+                Observation::IncludedAbsolutePathWarnings(paths) => ui::warning(format!(
+                    "Cloned {} may still reference the source worktree path",
+                    paths
+                        .iter()
+                        .map(|path| path.display().to_string())
+                        .collect::<Vec<_>>()
+                        .join(", ")
                 )),
             };
         }

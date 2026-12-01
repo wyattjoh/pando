@@ -38,6 +38,7 @@ pub(crate) struct CopyReport {
     pub(crate) copied: usize,
     pub(crate) cloned: Vec<PathBuf>,
     pub(crate) skipped: Vec<Skipped>,
+    pub(crate) absolute_path_warnings: Vec<PathBuf>,
 }
 
 #[derive(serde::Serialize)]
@@ -46,19 +47,47 @@ pub(crate) struct Skipped {
     pub(crate) reason: &'static str,
 }
 
-pub(crate) fn copy(source: &Path, destination: &Path, include_file: &Path) -> Result<CopyReport> {
+pub(crate) fn copy(
+    source: &Path,
+    destination: &Path,
+    include_file: &Path,
+    registered_worktrees: &[PathBuf],
+) -> Result<CopyReport> {
     let selected = RepositoryObservation::new(source).included_ignored_files(include_file)?;
     let mut report = CopyReport {
         copied: 0,
         cloned: Vec::new(),
         skipped: Vec::new(),
+        absolute_path_warnings: Vec::new(),
     };
     for selection in selected {
         let from = source.join(&selection.path);
         let to = destination.join(&selection.path);
         if selection.directory {
+            if registered_worktrees
+                .iter()
+                .any(|worktree| worktree.starts_with(&from))
+            {
+                report.skipped.push(Skipped {
+                    path: crate::protocol::BytePath::path(&selection.path),
+                    reason: "contains_worktree",
+                });
+                continue;
+            }
+            if fs::symlink_metadata(&to).is_ok() {
+                report.skipped.push(Skipped {
+                    path: crate::protocol::BytePath::path(&selection.path),
+                    reason: "destination_exists",
+                });
+                continue;
+            }
             match clone_directory(&from, &to) {
-                Ok(true) => report.cloned.push(selection.path),
+                Ok(true) => {
+                    if from.join("pyvenv.cfg").is_file() || from.join("CMakeCache.txt").is_file() {
+                        report.absolute_path_warnings.push(selection.path.clone());
+                    }
+                    report.cloned.push(selection.path);
+                }
                 Ok(false) => report.skipped.push(Skipped {
                     path: crate::protocol::BytePath::path(&selection.path),
                     reason: "clone_unsupported",
