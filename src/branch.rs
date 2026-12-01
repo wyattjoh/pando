@@ -1,6 +1,6 @@
 //! Authoritative branch classification for worktree navigation and creation.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use anyhow::{Context, Result, bail};
 
@@ -150,6 +150,26 @@ impl<'repository> Snapshot<'repository> {
 
     pub(crate) fn parent_record(&self, topic: &str) -> Option<&git::BranchParent> {
         self.parents.get(topic)
+    }
+
+    /// Finds the direct child on a descendant's recorded path to an ancestor.
+    /// Follow local parent names even if their pinned tips are incomplete:
+    /// cleanup would still rewrite those edges. Missing refs end the path.
+    pub(crate) fn child_on_parent_path(&self, ancestor: &str, descendant: &str) -> Option<&str> {
+        if ancestor == descendant {
+            return None;
+        }
+        let mut seen = HashSet::new();
+        let mut branch = self.local_commits.get_key_value(descendant)?.0.as_str();
+        while seen.insert(branch) {
+            let parent = self.parent_branch(branch)?;
+            if parent == ancestor {
+                return Some(branch);
+            }
+            self.local_commit(parent)?;
+            branch = parent;
+        }
+        None
     }
 
     /// Local children and their pinned Git identities, in ref order. Stray

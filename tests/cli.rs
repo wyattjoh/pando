@@ -2066,6 +2066,48 @@ fn reparent_refines_a_rebased_child_to_the_pinned_pre_rebase_tip_only() {
 }
 
 #[test]
+fn reparent_preserves_a_newer_child_cut_when_the_parent_was_rewound() {
+    let repo = Repository::new();
+    let root = repo.temp.path().join("topics");
+    let xdg = config_home_with_root(&root);
+    commit_merge_file(&repo.linked, "kept.txt", "kept\n", "kept parent change");
+    let kept = git_output(&repo.linked, ["rev-parse", "HEAD"]);
+    commit_merge_file(
+        &repo.linked,
+        "discarded-parent.txt",
+        "discarded\n",
+        "discarded parent change",
+    );
+    let cut = git_output(&repo.linked, ["rev-parse", "HEAD"]);
+    let created = create_command(&repo, &xdg, &["create", "child", "--from", "feature"]);
+    assert!(created.status.success(), "{created:?}");
+    let child = root.join("child");
+    commit_merge_file(&child, "child.txt", "child\n", "only child change");
+    git(&repo.linked, ["reset", "--hard", &kept]);
+
+    let merge = |cwd: &Path| {
+        let output = json_command_with_env(
+            cwd,
+            &["merge", "--input-output", "json"],
+            Some(&serde_json::json!({"schema_version": 1, "input": {"no_squash": true}})),
+            &[("XDG_CONFIG_HOME", xdg.path()), ("HOME", repo.temp.path())],
+        );
+        assert!(output.status.success(), "{output:?}");
+        assert_json_pure(&output)
+    };
+    let parent_landed = merge(&repo.linked);
+    assert_eq!(parent_landed["result"]["outcome"], "removed");
+    assert_eq!(git_output(&repo.main, ["rev-parse", "HEAD"]), kept);
+    let child_landed = merge(&child);
+    assert_eq!(child_landed["result"]["outcome"], "removed");
+    assert!(repo.main.join("child.txt").is_file());
+    assert!(!repo.main.join("discarded-parent.txt").exists());
+    assert_eq!(git_output(&repo.main, ["rev-parse", "HEAD^"]), kept);
+    assert_eq!(child_landed["context"]["initial"]["rebase_upstream"], cut);
+    assert_branch_parent(&repo, "child", "main", &cut);
+}
+
+#[test]
 fn reparent_in_place_only_changes_children_still_recorded_after_integration() {
     let repo = Repository::new();
     let base = git_output(&repo.main, ["rev-parse", "HEAD"]);
@@ -2384,6 +2426,77 @@ fn reparent_requires_the_exact_landed_target_before_cleanup_and_on_retry() {
     assert_branch_parent(&repo, "child", "feature", &old_tip);
     assert_eq!(fs::read(journal).unwrap(), saved);
     assert!(repo.linked.exists());
+}
+
+#[test]
+fn reparent_blocks_a_new_cycle_after_fast_forward_until_exact_retry_is_safe() {
+    let repo = Repository::new();
+    let old_tip = git_output(&repo.main, ["rev-parse", "HEAD"]);
+    commit_feature_change(&repo);
+    let landed = git_output(&repo.linked, ["rev-parse", "HEAD"]);
+    git(&repo.main, ["branch", "child", &landed]);
+    set_branch_parent(&repo, "child", "feature", &old_tip);
+    let input = serde_json::json!({"into": "main", "no_squash": true});
+    // Simulate a native Git writer changing the target's parent after the FF.
+    let (_bin, path, real_git) = git_with_injection(
+        "merge",
+        "--ff-only",
+        r#""$REAL_GIT" "$@" || exit $?
+        "$REAL_GIT" config --local branch.main.pando-parent child
+        exit $?"#,
+    );
+    let output = merge_request_with_git(&repo, &input, &path, &real_git);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let failed = assert_json_pure(&output);
+    assert_eq!(failed["error"]["code"], "merge.stale_plan");
+    assert_eq!(failed["context"]["phase"], "cleanup");
+    assert_eq!(
+        merge_effect(&failed, "fast_forward_merge")["completed"],
+        true
+    );
+    assert_eq!(
+        merge_effect(&failed, "reparent_children")["attempted"],
+        false
+    );
+    let journal = merge_journal_path(&repo);
+    let saved = fs::read(&journal).unwrap();
+    for (request, code) in [
+        (
+            serde_json::json!({"no_squash": true}),
+            "merge.policy_conflict",
+        ),
+        (input.clone(), "merge.target_descendant"),
+    ] {
+        let retry = restack_request(&repo, &request);
+        assert_eq!(retry.status.code(), Some(1), "{retry:?}");
+        assert_eq!(assert_json_pure(&retry)["error"]["code"], code);
+        assert_eq!(fs::read(&journal).unwrap(), saved);
+        assert_branch_parent(&repo, "child", "feature", &old_tip);
+        assert!(repo.linked.exists());
+    }
+    git(
+        &repo.main,
+        ["config", "--local", "--unset", "branch.main.pando-parent"],
+    );
+    let output = restack_request(&repo, &input);
+    assert!(output.status.success(), "{output:?}");
+    let retried = assert_json_pure(&output);
+    assert_eq!(retried["result"]["outcome"], "removed");
+    assert_eq!(
+        merge_effect(&retried, "pre_merge_hooks")["attempted"],
+        false
+    );
+    assert_eq!(
+        merge_effect(&retried, "fast_forward_merge")["attempted"],
+        false
+    );
+    assert_eq!(
+        merge_effect(&retried, "reparent_children")["completed"],
+        true
+    );
+    assert_eq!(git_output(&repo.main, ["rev-parse", "HEAD"]), landed);
+    assert_branch_parent(&repo, "child", "main", &landed);
+    assert!(!journal.exists());
 }
 
 #[test]
@@ -3404,6 +3517,85 @@ fn merge_into_rejects_unknown_remote_only_and_self_targets() {
 }
 
 #[test]
+fn merge_into_refuses_a_recorded_descendant_without_changing_the_stack() {
+    let repo = Repository::new();
+    let root = repo.temp.path().join("topics");
+    let xdg = config_home_with_root(&root);
+    commit_merge_file(&repo.linked, "first.txt", "first\n", "first parent change");
+    let cut = git_output(&repo.linked, ["rev-parse", "HEAD"]);
+    for (branch, parent) in [("child", "feature"), ("grandchild", "child")] {
+        let output = create_command(&repo, &xdg, &["create", branch, "--from", parent]);
+        assert!(output.status.success(), "{output:?}");
+    }
+    commit_merge_file(
+        &repo.linked,
+        "second.txt",
+        "second\n",
+        "second parent change",
+    );
+    let source = git_output(&repo.linked, ["rev-parse", "HEAD"]);
+    let run = |input| {
+        json_command_with_env(
+            &repo.linked,
+            &["merge", "--input-output", "json"],
+            Some(&serde_json::json!({"schema_version": 1, "input": input})),
+            &[("XDG_CONFIG_HOME", xdg.path()), ("HOME", repo.temp.path())],
+        )
+    };
+    for target in ["child", "grandchild"] {
+        for dry_run in [true, false] {
+            let output = run(serde_json::json!({
+                "into": target, "no_squash": true, "dry_run": dry_run,
+            }));
+            let response = assert_json_pure(&output);
+            assert_eq!(output.status.code(), Some(1), "{response}");
+            assert_eq!(response["error"]["code"], "merge.target_descendant");
+            assert_eq!(response["effects"], serde_json::json!([]));
+            let step = &response["next_steps"][0];
+            assert_eq!(step["action"], "git.inspect_branch_parent");
+            assert_eq!(step["mutation"], "none");
+            assert_eq!(
+                step["invocation"]["argv"],
+                serde_json::json!([
+                    "git",
+                    "config",
+                    "--local",
+                    "--get",
+                    "branch.child.pando-parent"
+                ])
+            );
+            assert_eq!(git_output(&repo.linked, ["rev-parse", "HEAD"]), source);
+            assert_eq!(git_output(&root.join(target), ["rev-parse", "HEAD"]), cut);
+            assert_branch_parent(&repo, "child", "feature", &cut);
+            assert_branch_parent(&repo, "grandchild", "child", &cut);
+            assert!(!repo.main.join(".git/pando-state/lifecycle").exists());
+        }
+    }
+    let human = Command::cargo_bin("pando")
+        .unwrap()
+        .args(["merge", "--into", "child", "--no-squash"])
+        .current_dir(&repo.linked)
+        .env("XDG_CONFIG_HOME", xdg.path())
+        .env("HOME", repo.temp.path())
+        .output()
+        .unwrap();
+    assert_eq!(human.status.code(), Some(1), "{human:?}");
+    assert!(human.stdout.is_empty(), "{human:?}");
+    let stderr = String::from_utf8_lossy(&human.stderr);
+    assert!(
+        stderr.contains("cycle") && stderr.contains("--into <branch>"),
+        "{stderr}"
+    );
+
+    let safe = run(serde_json::json!({"into": "main", "no_squash": true}));
+    assert!(safe.status.success(), "{safe:?}");
+    assert_eq!(assert_json_pure(&safe)["result"]["outcome"], "removed");
+    assert_eq!(git_output(&repo.main, ["rev-parse", "HEAD"]), source);
+    assert_branch_parent(&repo, "child", "main", &cut);
+    assert_branch_parent(&repo, "grandchild", "child", &cut);
+}
+
+#[test]
 fn merge_into_from_primary_switches_to_target() {
     let repo = Repository::new();
     git(&repo.main, ["branch", "integration"]);
@@ -3450,6 +3642,7 @@ fn json_merge_help_derives_request_result_and_catalogs_from_lifecycle_types() {
     for code in [
         "merge.validation_failed",
         "merge.invalid_target",
+        "merge.target_descendant",
         "merge.parent_tip_diverged",
     ] {
         assert!(
@@ -3459,7 +3652,11 @@ fn json_merge_help_derives_request_result_and_catalogs_from_lifecycle_types() {
                 .contains(&serde_json::json!(code))
         );
     }
-    for action in ["merge.retry", "reparent_children"] {
+    for action in [
+        "merge.retry",
+        "reparent_children",
+        "git.inspect_branch_parent",
+    ] {
         assert!(
             result["actions"]
                 .as_array()

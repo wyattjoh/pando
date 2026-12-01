@@ -242,9 +242,21 @@ and V2 journals keep the ordinary rebase.
 
 After a proven fast-forward and before removal, Pando re-points direct local
 children of the landed topic to its target, including with `--no-remove` and
-in-place merges. A child's recorded tip advances to the journaled pre-rebase
-topic tip only if that commit is an ancestor of the child. Otherwise the old
-tip stays unchanged. V1 and V2 journals have no pre-rebase tip to use.
+in-place merges. The journaled pre-rebase topic tip must be an ancestor of
+the child to replace its recorded tip. If the recorded tip is already a
+valid replay boundary, the replacement must also descend from it. A parent
+rewind therefore cannot move the child's replay boundary backward. V1 and
+V2 journals re-point names but do not refine tips.
+
+A fresh merge or dry run to a recorded descendant of the topic (direct or
+indirect) fails before journaling with `merge.target_descendant`: re-pointing
+the child on that path would create a cycle. The read-only
+`git.inspect_branch_parent` action shows the child's recorded parent; choose
+an `--into` target outside the topic's descendants. If lineage changes during
+execution and would create a cycle, the guard returns `merge.stale_plan`
+before fast-forward or, if integration already happened, before cleanup.
+Reconcile the lineage and repeat the original target and policy on a journaled
+retry; changing `into` is still `merge.policy_conflict`.
 
 `reparent_children` reports `details.children` as `{branch, from, to}` entries:
 planned changes in a dry run, successful rewrites in an execution (including

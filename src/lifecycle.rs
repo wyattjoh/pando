@@ -330,6 +330,7 @@ pub const MERGE_ERRORS: &[&str] = &[
     "merge.primary_forbidden",
     "merge.target_unavailable",
     "merge.invalid_target",
+    "merge.target_descendant",
     "merge.parent_unavailable",
     "merge.parent_tip_diverged",
     "merge.dirty",
@@ -366,6 +367,7 @@ pub const MERGE_ACTIONS: &[&str] = &[
     "worktree.enter_target",
     "worktree.create_target",
     "worktree.switch_primary",
+    "git.inspect_branch_parent",
 ];
 
 #[derive(Clone, Copy, Debug)]
@@ -385,6 +387,7 @@ pub enum PreflightFailureKind {
     LeaseBusy,
     TargetUnavailable,
     InvalidTarget,
+    TargetDescendant,
     ParentUnavailable,
     ParentTipDiverged,
     Blocked,
@@ -393,7 +396,12 @@ pub enum PreflightFailureKind {
 pub struct PreflightFailure {
     pub kind: PreflightFailureKind,
     error: anyhow::Error,
-    target: Option<Box<MergeTargetLocation>>,
+    detail: Option<Box<MergePreflightDetail>>,
+}
+#[derive(Debug)]
+enum MergePreflightDetail {
+    TargetUnavailable(MergeTargetLocation),
+    TargetDescendant { child: String, topic: BytePath },
 }
 impl std::fmt::Display for PreflightFailure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -406,7 +414,7 @@ impl From<anyhow::Error> for PreflightFailure {
         Self {
             kind: PreflightFailureKind::Blocked,
             error,
-            target: None,
+            detail: None,
         }
     }
 }
@@ -414,7 +422,7 @@ fn preflight(kind: PreflightFailureKind, message: impl Into<String>) -> Prefligh
     PreflightFailure {
         kind,
         error: anyhow::anyhow!(message.into()),
-        target: None,
+        detail: None,
     }
 }
 
@@ -431,27 +439,49 @@ pub fn merge_preflight_outcome(error: &PreflightFailure) -> MergeOutcome {
         PreflightFailureKind::LeaseBusy => "merge.busy",
         PreflightFailureKind::TargetUnavailable => "merge.target_unavailable",
         PreflightFailureKind::InvalidTarget => "merge.invalid_target",
+        PreflightFailureKind::TargetDescendant => "merge.target_descendant",
         PreflightFailureKind::ParentUnavailable => "merge.parent_unavailable",
         PreflightFailureKind::ParentTipDiverged => "merge.parent_tip_diverged",
         _ => "merge.blocked",
+    };
+    let (context, recovery) = match error.detail.as_deref() {
+        Some(MergePreflightDetail::TargetUnavailable(target)) => (
+            MergeOutcomeContext::TargetUnavailable(target.clone()),
+            target_recovery(target),
+        ),
+        Some(MergePreflightDetail::TargetDescendant { child, topic }) => (
+            MergeOutcomeContext::Unavailable {},
+            vec![RecoveryAction {
+                action: "git.inspect_branch_parent".into(),
+                description: format!(
+                    "Inspect the recorded parent of {child:?} before choosing how to proceed"
+                ),
+                mutation: MutationClass::None,
+                requires_human_approval: false,
+                invocation: RecoveryInvocation {
+                    argv: vec![
+                        "git".into(),
+                        "config".into(),
+                        "--local".into(),
+                        "--get".into(),
+                        git::branch_parent_config_keys(child)[1].clone(),
+                    ],
+                    stdin: None,
+                    working_directory: Some(topic.clone()),
+                },
+            }],
+        ),
+        None => (MergeOutcomeContext::Unavailable {}, Vec::new()),
     };
     MergeOutcome {
         result: Err(MergeError {
             code: code.into(),
             message: error.to_string(),
         }),
-        context: error
-            .target
-            .as_deref()
-            .map_or(MergeOutcomeContext::Unavailable {}, |target| {
-                MergeOutcomeContext::TargetUnavailable(target.clone())
-            }),
+        context,
         effects: Vec::new(),
         diagnostics: Vec::new(),
-        recovery: error
-            .target
-            .as_deref()
-            .map_or_else(Vec::new, target_recovery),
+        recovery,
         destination: None,
     }
 }
@@ -1010,6 +1040,17 @@ fn restack_needs_start(
     }
 }
 
+fn parent_cycle_message(source: &str, target: &str, child: &str, journaled: bool) -> String {
+    let guidance = if journaled {
+        "reconcile the recorded lineage before retrying with the original flags"
+    } else {
+        "choose a target outside this lineage with --into <branch>"
+    };
+    format!(
+        "target {target:?} is a recorded descendant of {source:?}; reparenting {child:?} to it would create a cycle; {guidance}"
+    )
+}
+
 /// Performs all lifecycle checks without changing Git, trust, hooks, or the journal.
 ///
 /// # Errors
@@ -1149,13 +1190,6 @@ fn plan_merge(
             ),
         ));
     }
-    let target_worktree = locate_target_worktree(
-        &repository,
-        &target,
-        target_source,
-        parent_branch.as_deref(),
-        in_place,
-    )?;
     let source_commit = merge_target.source_commit;
     let target_commit = merge_target.target_commit;
     let integration = match &journal {
@@ -1175,6 +1209,24 @@ fn plan_merge(
     if let Some(message) = integration.stale_reason() {
         return Err(preflight(PreflightFailureKind::StalePlan, message));
     }
+    if let Some(child) = snapshot.child_on_parent_path(&source, &target) {
+        let mut failure = preflight(
+            PreflightFailureKind::TargetDescendant,
+            parent_cycle_message(&source, &target, child, journal.is_some()),
+        );
+        failure.detail = Some(Box::new(MergePreflightDetail::TargetDescendant {
+            child: child.to_owned(),
+            topic: BytePath::path(&repository.current().path),
+        }));
+        return Err(failure);
+    }
+    let target_worktree = locate_target_worktree(
+        &repository,
+        &target,
+        target_source,
+        parent_branch.as_deref(),
+        in_place,
+    )?;
     let cleanup_pending = integration == merge_machine::IntegrationRecovery::Completed;
     let rebase_upstream = match &journal {
         Some(state) => state.rebase_upstream.clone(),
@@ -3273,6 +3325,17 @@ fn run_integration_step(
             "repository state changed after validation; retry before fast-forwarding",
         ));
     }
+    // Validation hooks can change parent records. Recheck before switching or
+    // fast-forwarding, using the same bounded observation as preflight.
+    let snapshot = Snapshot::observe(&plan.repository)
+        .map_err(|error| DriverStepFailure::new(MergeExecutionFailureKind::StalePlan, error))?;
+    let (source, target) = (&state.source_branch, &state.target_branch);
+    if let Some(child) = snapshot.child_on_parent_path(source, target) {
+        return Err(DriverStepFailure::new(
+            MergeExecutionFailureKind::StalePlan,
+            parent_cycle_message(source, target, child, true),
+        ));
+    }
     if plan.context.in_place {
         observe_merge_git(
             observations,
@@ -3322,6 +3385,30 @@ fn run_integration_step(
         .map_err(|error| DriverStepFailure::new(MergeExecutionFailureKind::Journal, error))
 }
 
+fn refined_child_tip<'a>(
+    history: HistoryObservation<'_>,
+    commit: &str,
+    recorded: Option<&str>,
+    proposed: Option<&'a str>,
+) -> Result<Option<&'a str>> {
+    let Some(tip) = proposed.filter(|&tip| recorded != Some(tip)) else {
+        return Ok(None);
+    };
+    if !history.is_ancestor(tip, commit)? {
+        return Ok(None);
+    }
+    // Preserve a usable replay cut unless the proposed one advances it.
+    // This also allows replacing a cut no longer in the child's history.
+    if let Some(recorded) = recorded {
+        if !recorded_tip_in_topic(history, recorded, tip)?
+            && recorded_tip_in_topic(history, recorded, commit)?
+        {
+            return Ok(None);
+        }
+    }
+    Ok(Some(tip))
+}
+
 fn run_reparent_step(
     plan: &MergePlan,
     state: &MergeJournal,
@@ -3347,6 +3434,12 @@ fn run_reparent_step(
             "source, target, or validation ancestry changed after integration; reconcile the lifecycle journal before retrying",
         ));
     }
+    if let Some(child) = snapshot.child_on_parent_path(source, target) {
+        return Err(DriverStepFailure::new(
+            MergeExecutionFailureKind::StalePlan,
+            parent_cycle_message(source, target, child, true),
+        ));
+    }
     let children: Vec<_> = snapshot.direct_children(source).collect();
     if children.is_empty() {
         return Ok(());
@@ -3363,19 +3456,15 @@ fn run_reparent_step(
         "Failed to reparent child branches",
         || {
             for (branch, commit, record) in children {
-                let tip = match state.pre_rebase_source_tip.as_deref() {
-                    Some(tip)
-                        if record.tip.as_deref() != Some(tip)
-                            && history.is_ancestor(tip, commit).with_context(|| {
-                                format!(
-                                    "cannot verify the landed topic's old tip for child {branch:?}"
-                                )
-                            })? =>
-                    {
-                        Some(tip)
-                    }
-                    _ => None,
-                };
+                let tip = refined_child_tip(
+                    history,
+                    commit,
+                    record.tip.as_deref(),
+                    state.pre_rebase_source_tip.as_deref(),
+                )
+                .with_context(|| {
+                    format!("cannot verify the replay boundary for child {branch:?}")
+                })?;
                 mutation.reparent(branch, target, tip).with_context(|| {
                     format!("failed to reparent branch {branch:?} from {source:?} to {target:?}")
                 })?;
@@ -4397,19 +4486,21 @@ fn target_unavailable(
     PreflightFailure {
         kind: PreflightFailureKind::TargetUnavailable,
         error: anyhow::anyhow!(message),
-        target: Some(Box::new(MergeTargetLocation {
-            problem,
-            target_branch: target.to_owned(),
-            target_source: source,
-            parent_branch: parent_branch.map(str::to_owned),
-            primary_worktree: BytePath::path(&primary),
-            primary_branch,
-            topic_worktree: BytePath::path(&repository.current().path),
-            target_worktrees: owners
-                .iter()
-                .map(|owner| BytePath::path(&owner.path))
-                .collect(),
-        })),
+        detail: Some(Box::new(MergePreflightDetail::TargetUnavailable(
+            MergeTargetLocation {
+                problem,
+                target_branch: target.to_owned(),
+                target_source: source,
+                parent_branch: parent_branch.map(str::to_owned),
+                primary_worktree: BytePath::path(&primary),
+                primary_branch,
+                topic_worktree: BytePath::path(&repository.current().path),
+                target_worktrees: owners
+                    .iter()
+                    .map(|owner| BytePath::path(&owner.path))
+                    .collect(),
+            },
+        ))),
     }
 }
 

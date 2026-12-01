@@ -2813,7 +2813,8 @@
         "trust.review_squash_generator",
         "worktree.enter_target",
         "worktree.create_target",
-        "worktree.switch_primary"
+        "worktree.switch_primary",
+        "git.inspect_branch_parent"
       ],
       "error_codes": [
         "json.invalid_request",
@@ -2822,6 +2823,7 @@
         "merge.primary_forbidden",
         "merge.target_unavailable",
         "merge.invalid_target",
+        "merge.target_descendant",
         "merge.parent_unavailable",
         "merge.parent_tip_diverged",
         "merge.dirty",
