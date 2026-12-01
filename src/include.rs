@@ -106,6 +106,7 @@ pub(crate) fn copy(
     Ok(report)
 }
 
+#[derive(Debug)]
 enum CloneResult {
     Cloned,
     Skipped(&'static str),
