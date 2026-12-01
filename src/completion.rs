@@ -38,6 +38,21 @@ pub fn switch_candidates() -> Vec<CompletionCandidate> {
     candidates
 }
 
+/// Local and remote-qualified branch names for a new branch's start point.
+#[must_use]
+pub fn from_candidates() -> Vec<CompletionCandidate> {
+    let Some(context) = branch_context() else {
+        return Vec::new();
+    };
+    context
+        .branches
+        .local
+        .iter()
+        .chain(&context.branches.remote)
+        .map(CompletionCandidate::new)
+        .collect()
+}
+
 /// Branches `create` accepts: those without a registered worktree. `Intent::Create`
 /// refuses a branch that already has one.
 #[must_use]

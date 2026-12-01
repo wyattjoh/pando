@@ -56,10 +56,16 @@ pub enum TrustCommand {
 /// # Errors
 ///
 /// Returns an error when repository planning, user approval, creation, or setup fails.
-pub fn switch(branch: Option<String>, branches: bool, fetch: bool) -> Result<()> {
+pub fn switch(
+    branch: Option<String>,
+    branches: bool,
+    from: Option<&str>,
+    fetch: bool,
+) -> Result<()> {
     let _span = debug::Span::new("switch");
     let cwd = env::current_dir().context("failed to read the current directory")?;
     let Some(branch) = branch else {
+        anyhow::ensure!(from.is_none(), "switch --from requires a branch");
         let initial_view = if branches {
             PickerView::Branch
         } else {
@@ -73,7 +79,7 @@ pub fn switch(branch: Option<String>, branches: bool, fetch: bool) -> Result<()>
     };
     // Preparation observes the repository itself; the adapter only needs its
     // own snapshot on the rare hook-approval path, so it defers that discovery.
-    resolve_and_switch(None, &branch, Intent::Switch, fetch)
+    resolve_and_switch(None, &branch, Intent::Switch, from, fetch)
 }
 
 /// Creates a worktree for `branch` and emits its destination.
@@ -85,8 +91,8 @@ pub fn switch(branch: Option<String>, branches: bool, fetch: bool) -> Result<()>
 ///
 /// Returns an error when the branch is already registered, or when repository planning,
 /// hook approval, creation, or setup fails.
-pub fn create(branch: &str, fetch: bool) -> Result<()> {
-    resolve_and_switch(None, branch, Intent::Create, fetch)
+pub fn create(branch: &str, from: Option<&str>, fetch: bool) -> Result<()> {
+    resolve_and_switch(None, branch, Intent::Create, from, fetch)
 }
 
 /// Prints one stable current-worktree property.
@@ -113,28 +119,33 @@ pub fn get(property: GetProperty) -> Result<()> {
 ///
 /// # Errors
 /// Returns an error when the branch or repository cannot be resolved.
-pub fn switch_dry_run(branch: Option<String>, fetch: bool) -> Result<()> {
-    let branch = branch.context("switch --dry-run requires a branch")?;
-    plan_dry_run(&branch, Intent::Switch, fetch)
+pub fn switch_dry_run(branch: Option<String>, from: Option<&str>, fetch: bool) -> Result<()> {
+    let branch = branch.context(if from.is_some() {
+        "switch --from requires a branch"
+    } else {
+        "switch --dry-run requires a branch"
+    })?;
+    plan_dry_run(&branch, Intent::Switch, from, fetch)
 }
 
 /// Previews creation without creating directories, worktrees, trust, or setup records.
 ///
 /// # Errors
 /// Returns an error when the branch is already registered or cannot be resolved.
-pub fn create_dry_run(branch: &str, fetch: bool) -> Result<()> {
-    plan_dry_run(branch, Intent::Create, fetch)
+pub fn create_dry_run(branch: &str, from: Option<&str>, fetch: bool) -> Result<()> {
+    plan_dry_run(branch, Intent::Create, from, fetch)
 }
 
-fn plan_dry_run(branch: &str, intent: Intent, fetch: bool) -> Result<()> {
+fn plan_dry_run(branch: &str, intent: Intent, from: Option<&str>, fetch: bool) -> Result<()> {
     let input = OperationInput {
         branch: Some(branch.into()),
         remote: None,
+        from: from.map(str::to_owned),
         fetch,
         dry_run: true,
         description: None,
     };
-    match worktree_plan::prepare(intent, &input, false, None) {
+    match worktree_plan::prepare(intent, &input, false, None, None) {
         Preparation::RemoteSelection { destination, .. } => ui::finish(format!(
             "Would create a worktree for {branch} at {}; no changes made.",
             destination.display()
@@ -504,17 +515,17 @@ fn pick_and_switch(
         PickerChoice::Worktree(identity) => {
             let chosen = choices[identity];
             if let WorktreeKind::Branch(branch) = &chosen.kind {
-                return resolve_and_switch(Some(repository), branch, Intent::Switch, fetch);
+                return resolve_and_switch(Some(repository), branch, Intent::Switch, None, fetch);
             }
             branch::reject_fetch(fetch, branch::FETCH_REGISTERED_WORKTREE)?;
             enter_existing(repository, &chosen.path)
         }
         PickerChoice::Branch(branch) => {
-            resolve_and_switch(Some(repository), &branch, Intent::Switch, fetch)
+            resolve_and_switch(Some(repository), &branch, Intent::Switch, None, fetch)
         }
         PickerChoice::Create => {
             let branch = read_branch_name()?;
-            resolve_and_switch(Some(repository), &branch, Intent::Switch, fetch)
+            resolve_and_switch(Some(repository), &branch, Intent::Switch, None, fetch)
         }
     }
 }
@@ -1263,20 +1274,29 @@ fn resolve_and_switch(
     repository: Option<&Repository>,
     branch: &str,
     intent: Intent,
+    from: Option<&str>,
     fetch: bool,
 ) -> Result<()> {
     let _span = debug::Span::new("resolve switch");
     let mut input = OperationInput {
         branch: Some(branch.into()),
         remote: None,
+        from: from.map(str::to_owned),
         fetch,
         dry_run: false,
         description: None,
     };
     let mut authorize_new = false;
     let mut setup_decision = None;
+    let mut confirmed_start = None;
     loop {
-        match worktree_plan::prepare(intent, &input, authorize_new, setup_decision) {
+        match worktree_plan::prepare(
+            intent,
+            &input,
+            authorize_new,
+            setup_decision,
+            confirmed_start.as_ref(),
+        ) {
             Preparation::RemoteSelection { remotes, .. } => {
                 input.remote = Some(choose_remote(&remotes, branch)?);
             }
@@ -1302,6 +1322,7 @@ fn resolve_and_switch(
                     Intent::Create => announce_new_branch(&facts)?,
                 }
                 authorize_new = true;
+                confirmed_start = facts.explicit_start;
             }
             Preparation::SetupRecoveryRequired { .. } => {
                 setup_decision = Some(choose_setup_recovery()?);

@@ -73,6 +73,8 @@ catalogs. The schemas restrict
 request and response `schema_version` to the literal `1`, and response `status`
 to `"success"` or `"error"`. Dry-run mutating requests use
 `input.dry_run:true`. Merge requests may set `input.into` to an existing local target branch; retries must repeat it exactly. Merge `target_source` can include `argument` as well as the existing values; consumers should tolerate additional values.
+`switch` and `create` requests accept `input.from` for a genuinely new
+branch. `switch` still requires human approval to create a new branch.
 `create` requests may include `input.description` to set the repository-local
 Git branch description as part of creation, so do not follow a successful
 request with a separate `git config branch.<name>.description` call.
@@ -95,8 +97,8 @@ for leaf contracts and approval rules.
 | Command | Purpose | Reference |
 |---|---|---|
 | `list [-b\|--branches]` | List worktrees belonging to the current repository, or local branches (including unattached ones) with `--branches` | [`references/commands/switch.md` (navigation)](references/commands/switch.md) |
-| `switch [-b\|--branches] [--fetch] [--dry-run] [branch]` | Choose, create, or switch to a worktree and print its path; `--branches` opens the picker in branch view, `--fetch` refreshes the fresh base ref | [`references/commands/switch.md` (navigation)](references/commands/switch.md) |
-| `create [--fetch] [--dry-run] <branch>` | Create a worktree and print its path, without confirming a new branch | [`references/commands/switch.md` (navigation)](references/commands/switch.md) |
+| `switch [-b\|--branches] [--from REF] [--fetch] [--dry-run] [branch]` | Choose, create, or switch to a worktree and print its path; `--from` selects the start of a genuinely new branch | [`references/commands/switch.md` (navigation)](references/commands/switch.md) |
+| `create [--from REF] [--fetch] [--dry-run] <branch>` | Create a worktree and print its path, without confirming a new branch | [`references/commands/switch.md` (navigation)](references/commands/switch.md) |
 | `get <property>` | Print one current-worktree property | [`references/commands/switch.md` (navigation)](references/commands/switch.md) |
 | `remove [--force] [--dry-run] [branches...]` | Remove one or more topic worktrees while retaining their branches, reporting each one's size as it goes | [`references/commands/lifecycle.md`](references/commands/lifecycle.md) |
 | `clean [--dry-run]` | Interactively select branch or detached worktrees to remove, showing the disk each occupies. Human output only | [`references/commands/lifecycle.md`](references/commands/lifecycle.md) |
@@ -139,16 +141,16 @@ pando switch                 # interactive picker
 pando switch --branches      # interactive picker, starting in branch view
 pd switch main --verbose     # diagnose elapsed phases on stderr
 pando create feature/login   # create without confirming; fails if it exists
-pando create --fetch topic   # refresh the fresh base ref first (base: fresh only)
+pando create topic --from origin/release --fetch  # refresh only origin/release first
 
 # Agents create and describe a branch in one request
 printf '%s\n' '{"schema_version":1,"input":{"branch":"feature/login","description":"Add the login flow"}}' \
   | pando create --input-output json
 ```
-New branches start at the invoking worktree's `HEAD` unless `worktrees.base`
-is `fresh`, which cuts them from the target branch's remote-tracking ref
-instead. Nothing is fetched implicitly; `--fetch` refreshes exactly that one
-ref. See [`references/config.md`](references/config.md).
+Without `--from`, new branches start at the invoking `HEAD` or the
+remote-tracking ref selected by `worktrees.base: fresh`. See
+[`switch` and `create`](references/commands/switch.md) for explicit start
+points and fetch rules.
 The picker shows local HEAD committer timestamps and uses the same anchored
 `.../` path abbreviation as human `pando list` output. It starts in the
 configured sort mode. Ctrl-S cycles Git order, branch A-Z, last commit newest-first, and

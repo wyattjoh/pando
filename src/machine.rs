@@ -67,6 +67,7 @@ fn resolve_request(
             OperationInput {
                 branch,
                 remote: None,
+                from: None,
                 fetch: false,
                 dry_run: false,
                 description: None,
@@ -95,10 +96,11 @@ fn resolve_request(
 pub fn switch(
     request_mode: bool,
     branch: Option<String>,
+    from: Option<String>,
     fetch: bool,
     dry_run: bool,
 ) -> Result<()> {
-    resolve(Intent::Switch, request_mode, branch, fetch, dry_run)
+    resolve(Intent::Switch, request_mode, branch, from, fetch, dry_run)
 }
 
 /// Runs the non-interactive create interface.
@@ -111,21 +113,23 @@ pub fn switch(
 pub fn create(
     request_mode: bool,
     branch: Option<String>,
+    from: Option<String>,
     fetch: bool,
     dry_run: bool,
 ) -> Result<()> {
-    resolve(Intent::Create, request_mode, branch, fetch, dry_run)
+    resolve(Intent::Create, request_mode, branch, from, fetch, dry_run)
 }
 
 fn resolve(
     intent: Intent,
     request_mode: bool,
     branch: Option<String>,
+    from: Option<String>,
     fetch: bool,
     dry_run: bool,
 ) -> Result<()> {
     let command = intent.id();
-    if request_mode && (dry_run || fetch) {
+    if request_mode && (dry_run || fetch || from.is_some()) {
         return emit_err(
             command,
             None,
@@ -140,8 +144,10 @@ fn resolve(
     if !request_mode {
         input.dry_run = dry_run;
         input.fetch = fetch;
+        input.from = from;
     }
-    let prepared = crate::worktree_plan::prepare(intent, &input, intent == Intent::Create, None);
+    let prepared =
+        crate::worktree_plan::prepare(intent, &input, intent == Intent::Create, None, None);
     let outcome = crate::worktree_plan::finish_noninteractive(prepared);
     let failed = outcome.result.is_err();
     emit(

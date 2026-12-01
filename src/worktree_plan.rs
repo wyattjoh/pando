@@ -18,8 +18,8 @@ use crate::protocol::{
 use crate::{
     Worktree, WorktreeKind,
     branch::{
-        self, BaseResolution, Classification, ExactFetch, FETCH_HEAD_BASE, FETCH_LOCAL_BRANCH,
-        FETCH_REGISTERED_WORKTREE, FETCH_REMOTE_BRANCH, Snapshot,
+        self, BaseResolution, Classification, ExactFetch, FETCH_LOCAL_BRANCH,
+        FETCH_REGISTERED_WORKTREE, FETCH_REMOTE_BRANCH, FetchIntent, Snapshot,
     },
     config::{EffectiveConfig, HookPhase},
     debug,
@@ -38,6 +38,7 @@ pub(crate) const SWITCH_ERRORS: &[&str] = &[
     "switch.selection_required",
     "switch.invalid_branch",
     "switch.config_invalid",
+    "switch.from_not_applicable",
     "switch.fetch_not_applicable",
     "switch.base_unavailable",
     "switch.destination_unavailable",
@@ -66,6 +67,7 @@ pub(crate) const CREATE_ERRORS: &[&str] = &[
     "create.invalid_branch",
     "create.branch_registered",
     "create.config_invalid",
+    "create.from_not_applicable",
     "create.fetch_not_applicable",
     "create.base_unavailable",
     "create.destination_unavailable",
@@ -111,6 +113,8 @@ pub(crate) struct SwitchInput {
     #[serde(default)]
     pub(crate) remote: Option<String>,
     #[serde(default)]
+    pub(crate) from: Option<String>,
+    #[serde(default)]
     pub(crate) fetch: bool,
     #[serde(default)]
     pub(crate) dry_run: bool,
@@ -125,6 +129,8 @@ pub(crate) struct CreateInput {
     #[serde(default)]
     pub(crate) remote: Option<String>,
     #[serde(default)]
+    pub(crate) from: Option<String>,
+    #[serde(default)]
     pub(crate) fetch: bool,
     #[serde(default)]
     pub(crate) dry_run: bool,
@@ -137,6 +143,7 @@ pub(crate) struct CreateInput {
 pub(crate) struct OperationInput {
     pub(crate) branch: Option<String>,
     pub(crate) remote: Option<String>,
+    pub(crate) from: Option<String>,
     pub(crate) fetch: bool,
     pub(crate) dry_run: bool,
     pub(crate) description: Option<String>,
@@ -147,6 +154,7 @@ impl From<SwitchInput> for OperationInput {
         Self {
             branch: input.branch,
             remote: input.remote,
+            from: input.from,
             fetch: input.fetch,
             dry_run: input.dry_run,
             description: None,
@@ -159,6 +167,7 @@ impl From<CreateInput> for OperationInput {
         Self {
             branch: input.branch,
             remote: input.remote,
+            from: input.from,
             fetch: input.fetch,
             dry_run: input.dry_run,
             description: input.description,
@@ -183,6 +192,8 @@ pub(crate) enum OperationResult {
         start_point: String,
         #[serde(skip_serializing_if = "Option::is_none")]
         base_ref: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        from: Option<String>,
         approval_required: bool,
     },
     CreationPlan {
@@ -194,6 +205,8 @@ pub(crate) enum OperationResult {
         start_point: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
         base_ref: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        from: Option<String>,
         remote: Option<String>,
     },
     Created {
@@ -205,6 +218,8 @@ pub(crate) enum OperationResult {
         start_point: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
         base_ref: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        from: Option<String>,
         remote: Option<String>,
     },
 }
@@ -232,32 +247,6 @@ enum Source {
     Local { commit: String },
     Remote { reference: String, commit: String },
     New { base: git::NewBranchBase },
-}
-
-/// Whether the caller requested the only network mutation supported by planning.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum FetchIntent {
-    None,
-    Refresh,
-    Preview,
-}
-
-impl FetchIntent {
-    const fn new(fetch: bool, dry_run: bool) -> Self {
-        match (fetch, dry_run) {
-            (false, _) => Self::None,
-            (true, false) => Self::Refresh,
-            (true, true) => Self::Preview,
-        }
-    }
-
-    const fn requested(self) -> bool {
-        !matches!(self, Self::None)
-    }
-
-    const fn refreshes(self) -> bool {
-        matches!(self, Self::Refresh)
-    }
 }
 
 /// A deterministic plan with no terminal or JSON representation concerns.
@@ -456,6 +445,7 @@ enum Blocker {
         remotes: Vec<String>,
         destination: PathBuf,
     },
+    FromNotApplicable,
     FetchNotApplicable {
         message: String,
     },
@@ -475,6 +465,13 @@ pub(crate) enum Delivery {
     Captured,
 }
 
+/// The explicit start point shown before interactive confirmation.
+#[derive(Debug)]
+pub(crate) struct ConfirmedStart {
+    origin: git::StartOrigin,
+    commit: String,
+}
+
 /// Renderable facts for a genuinely new branch decision.
 #[derive(Debug)]
 pub(crate) struct NewBranchFacts {
@@ -484,6 +481,7 @@ pub(crate) struct NewBranchFacts {
     pub(crate) base_ref: Option<String>,
     pub(crate) dirty_source: bool,
     pub(crate) fetch_output: Option<String>,
+    pub(crate) explicit_start: Option<ConfirmedStart>,
 }
 
 /// Opaque, single-use authority produced from current repository facts.
@@ -595,6 +593,7 @@ pub(crate) fn prepare(
     input: &OperationInput,
     authorize_new: bool,
     setup_decision: Option<SetupRecoveryDecision>,
+    confirmed_start: Option<&ConfirmedStart>,
 ) -> Preparation {
     let failure = |code: &str, message: String| {
         Preparation::Complete(OperationOutcome {
@@ -618,6 +617,12 @@ pub(crate) fn prepare(
             );
         }
     };
+    if intent == Intent::Switch && input.branch.is_none() && input.from.is_some() {
+        return failure(
+            &format!("{}.from_not_applicable", intent.id()),
+            "--from requires a destination branch".into(),
+        );
+    }
     let observation = RepositoryObservation::new(&current_dir);
     let repository = match if input.branch.is_none() && intent == Intent::Switch {
         observation.repository_with_metadata()
@@ -700,16 +705,9 @@ pub(crate) fn prepare(
             destination: None,
         });
     };
-    let fetch = FetchIntent::new(input.fetch, input.dry_run);
-    let registered = registered_plan(
-        &repository,
-        intent,
-        &branch,
-        input.remote.as_deref(),
-        fetch,
-        input.description.clone(),
-        input.dry_run,
-    );
+    // An explicit start has already been refreshed (if requested) before it was shown.
+    let fetch = FetchIntent::new(input.fetch && confirmed_start.is_none(), input.dry_run);
+    let registered = registered_plan(&repository, intent, &branch, input, fetch);
     let planned = if let Some(registered) = registered {
         Ok(registered)
     } else {
@@ -717,19 +715,20 @@ pub(crate) fn prepare(
             Ok(snapshot) => snapshot,
             Err(error) => return failure("repository.invalid", format!("{error:#}")),
         };
-        plan(
-            &repository,
-            &snapshot,
-            intent,
-            &branch,
-            input.remote.as_deref(),
-            fetch,
-            input.description.clone(),
-            input.dry_run,
-        )
+        plan(&repository, &snapshot, intent, &branch, input, fetch)
     };
-    let plan = match planned {
+    let stale_start = || {
+        let message = "the confirmed --from start point changed before worktree creation; \
+                       rerun to review the new start point";
+        failure(&format!("{}.plan_stale", intent.id()), message.into())
+    };
+    let mut plan = match planned {
         Ok(Ok(plan)) => plan,
+        Ok(Err(Blocker::BaseUnavailable { .. } | Blocker::FromNotApplicable))
+            if confirmed_start.is_some() =>
+        {
+            return stale_start();
+        }
         Ok(Err(Blocker::RemoteSelectionRequired {
             remotes,
             destination,
@@ -761,6 +760,7 @@ pub(crate) fn prepare(
                 &destination,
                 &branch,
                 working_directory,
+                input,
             );
             return Preparation::ApprovalRequired { candidate, outcome };
         }
@@ -775,6 +775,14 @@ pub(crate) fn prepare(
         }
         Err(error) => return failure("repository.invalid", format!("{error:#}")),
     };
+    if let Some(confirmed) = confirmed_start {
+        match &plan.source {
+            Source::New { base }
+                if base.origin == confirmed.origin && base.commit == confirmed.commit => {}
+            _ => return stale_start(),
+        }
+        plan.fetch = FetchIntent::new(input.fetch, input.dry_run);
+    }
     if !input.dry_run && matches!(plan.source, Source::Registered(_)) {
         match registered_setup_requires_choice(&repository, &plan) {
             Ok(true) => {
@@ -799,6 +807,7 @@ pub(crate) fn prepare(
                             &destination,
                             &branch,
                             working_directory,
+                            input,
                         );
                         Preparation::ApprovalRequired { candidate, outcome }
                     }
@@ -820,10 +829,14 @@ pub(crate) fn prepare(
         let facts = NewBranchFacts {
             branch: branch.clone(),
             destination: plan.destination.clone(),
-            source: new_branch_source(&repository, base),
-            base_ref: base.base_ref.as_ref().map(git::BaseRef::reference),
+            source: new_branch_source(&repository, base, input.from.as_deref()),
+            base_ref: base.base_ref().map(git::BaseRef::reference),
             dirty_source,
             fetch_output: base.fetch_output.clone(),
+            explicit_start: input.from.as_ref().map(|_| ConfirmedStart {
+                origin: base.origin.clone(),
+                commit: base.commit.clone(),
+            }),
         };
         let outcome = if intent == Intent::Switch {
             if input.dry_run {
@@ -833,7 +846,8 @@ pub(crate) fn prepare(
                         destination: BytePath::path(&plan.destination),
                         kind: "new",
                         start_point: base.commit.clone(),
-                        base_ref: base.base_ref.as_ref().map(git::BaseRef::reference),
+                        base_ref: base.base_ref().map(git::BaseRef::reference),
+                        from: input.from.clone(),
                         approval_required: true,
                     }),
                     context: OperationContext::Empty {},
@@ -864,7 +878,8 @@ pub(crate) fn prepare(
                     destination: BytePath::path(&plan.destination),
                     kind: Some("new"),
                     start_point: Some(base.commit.clone()),
-                    base_ref: base.base_ref.as_ref().map(git::BaseRef::reference),
+                    base_ref: base.base_ref().map(git::BaseRef::reference),
+                    from: input.from.clone(),
                     remote: None,
                 }),
                 context: OperationContext::Empty {},
@@ -1692,9 +1707,16 @@ fn incomplete_setup_outcome(branch: String, working_directory: BytePath) -> Oper
     }
 }
 
-fn new_branch_source(repository: &Repository, base: &git::NewBranchBase) -> String {
+fn new_branch_source(
+    repository: &Repository,
+    base: &git::NewBranchBase,
+    from: Option<&str>,
+) -> String {
     let commit = &base.commit;
-    if let Some(base_ref) = &base.base_ref {
+    if let Some(spec) = from {
+        return format!("--from {spec:?} at {commit}");
+    }
+    if let Some(base_ref) = base.base_ref() {
         return format!("branch {:?} at {commit}", base_ref.reference());
     }
     match &repository.current().kind {
@@ -1710,8 +1732,16 @@ fn approval_required_outcome(
     destination: &Path,
     branch: &str,
     working_directory: BytePath,
+    input: &OperationInput,
 ) -> OperationOutcome {
     let command = intent.id();
+    let mut argv = vec!["pando".into(), command.into(), branch.into()];
+    if let Some(from) = &input.from {
+        argv.push(format!("--from={from}"));
+        if input.fetch {
+            argv.push("--fetch".into());
+        }
+    }
     OperationOutcome {
         result: Err(OperationFailure {
             code: "trust.approval_required".into(),
@@ -1742,7 +1772,7 @@ fn approval_required_outcome(
             mutation: MutationClass::Trust,
             requires_human_approval: true,
             invocation: RecoveryInvocation {
-                argv: vec!["pando".into(), command.into(), branch.into()],
+                argv,
                 stdin: None,
                 working_directory: Some(working_directory),
             },
@@ -1772,11 +1802,8 @@ fn execute_planned(
     match execute(repository, plan, observations) {
         Ok(execution) => {
             let (kind, start_point, base_ref) = new_base.map_or((None, None, None), |base| {
-                (
-                    Some("new"),
-                    Some(base.commit),
-                    base.base_ref.map(|reference| reference.reference()),
-                )
+                let base_ref = base.base_ref().map(git::BaseRef::reference);
+                (Some("new"), Some(base.commit), base_ref)
             });
             let result = if input.dry_run {
                 OperationResult::CreationPlan {
@@ -1785,6 +1812,7 @@ fn execute_planned(
                     kind,
                     start_point,
                     base_ref,
+                    from: input.from.clone(),
                     remote: source_remote(&plan.source),
                 }
             } else {
@@ -1794,6 +1822,7 @@ fn execute_planned(
                     kind,
                     start_point,
                     base_ref,
+                    from: input.from.clone(),
                     remote: source_remote(&plan.source),
                 }
             };
@@ -1844,6 +1873,11 @@ fn blocker_outcome(
     match blocker {
         Blocker::InvalidBranch { message } => simple(format!("{command}.invalid_branch"), message),
         Blocker::ConfigInvalid { message } => simple(format!("{command}.config_invalid"), message),
+        Blocker::FromNotApplicable => simple(
+            format!("{command}.from_not_applicable"),
+            "--from only applies to a genuinely new branch; omit it to use an existing branch"
+                .into(),
+        ),
         Blocker::FetchNotApplicable { message } => {
             simple(format!("{command}.fetch_not_applicable"), message)
         }
@@ -2124,23 +2158,23 @@ fn bounded_diagnostic(source: &str, stream: &str, bytes: &[u8]) -> Diagnostic {
 }
 
 /// Resolves the registered-worktree fast path without observing unrelated refs.
-#[allow(clippy::too_many_arguments)]
 fn registered_plan(
     repository: &Repository,
     intent: Intent,
     branch: &str,
-    remote: Option<&str>,
+    input: &OperationInput,
     fetch: FetchIntent,
-    description: Option<String>,
-    dry_run: bool,
 ) -> Option<Result<Plan, Blocker>> {
     let worktree = crate::worktree_for_branch(&repository.worktrees, branch)?.clone();
+    if input.from.is_some() {
+        return Some(Err(Blocker::FromNotApplicable));
+    }
     if let Err(error) = branch::reject_fetch(fetch.requested(), FETCH_REGISTERED_WORKTREE) {
         return Some(Err(Blocker::FetchNotApplicable {
             message: format!("{error:#}"),
         }));
     }
-    if remote.is_some() {
+    if input.remote.is_some() {
         return Some(Err(Blocker::IrrelevantRemote));
     }
     if !worktree.navigable() {
@@ -2155,11 +2189,11 @@ fn registered_plan(
         destination: worktree.path.clone(),
         source: Source::Registered(worktree),
         config: None,
-        description,
+        description: input.description.clone(),
         include_file: None,
         registered_worktrees: Vec::new(),
         fetch,
-        dry_run,
+        dry_run: input.dry_run,
     }))
 }
 
@@ -2171,26 +2205,16 @@ fn registered_plan(
 /// # Errors
 ///
 /// Returns an error when Git cannot classify the branch or configuration cannot be loaded.
-#[allow(clippy::too_many_arguments, clippy::too_many_lines)] // One authoritative planner owns every classification and safety check.
+#[allow(clippy::too_many_lines)] // One authoritative planner owns every classification and safety check.
 fn plan(
     repository: &Repository,
     snapshot: &Snapshot<'_>,
     intent: Intent,
     branch: &str,
-    remote: Option<&str>,
+    input: &OperationInput,
     fetch: FetchIntent,
-    description: Option<String>,
-    dry_run: bool,
 ) -> Result<Result<Plan, Blocker>> {
-    if let Some(plan) = registered_plan(
-        repository,
-        intent,
-        branch,
-        remote,
-        fetch,
-        description.clone(),
-        dry_run,
-    ) {
+    if let Some(plan) = registered_plan(repository, intent, branch, input, fetch) {
         return Ok(plan);
     }
     if let Err(error) = snapshot.validate(branch) {
@@ -2200,6 +2224,9 @@ fn plan(
     }
     let classification = snapshot.classify(branch);
     debug_assert!(!matches!(classification, Classification::Registered(_)));
+    if input.from.is_some() && classification != Classification::New {
+        return Ok(Err(Blocker::FromNotApplicable));
+    }
 
     let Some(primary) = repository.primary.as_ref() else {
         return Ok(Err(Blocker::PrimaryUnavailable));
@@ -2246,29 +2273,24 @@ fn plan(
         }));
     }
 
-    // A requested fresh-base fetch is itself a repository mutation, so gate it
-    // before source planning. Other source planning is read-only and remains
-    // ahead of approval to preserve remote-choice and validation behavior.
-    if !dry_run && fetch.refreshes() {
-        if let Some(candidate) = approval_candidate(repository, &config)? {
-            return Ok(Err(Blocker::ApprovalRequired {
-                candidate,
-                destination,
-            }));
-        }
-    }
-
     let source = match plan_source(
         snapshot,
         classification,
         branch,
-        remote,
+        input,
         &config,
         fetch,
         &destination,
     ) {
         Ok(SourceResolution::Planned(source)) => source,
         Ok(SourceResolution::FetchRequired(requirement)) if fetch.refreshes() => {
+            // Approval must precede the network mutation, even if the ref is absent.
+            if let Some(candidate) = approval_candidate(repository, &config)? {
+                return Ok(Err(Blocker::ApprovalRequired {
+                    candidate,
+                    destination,
+                }));
+            }
             let output = git::RefMutation::new(&repository.current().path)
                 .fetch_base_ref(&requirement.base_ref)?;
             let refreshed_repository =
@@ -2279,10 +2301,8 @@ fn plan(
                 &refreshed_snapshot,
                 intent,
                 branch,
-                remote,
+                input,
                 FetchIntent::None,
-                description,
-                dry_run,
             )? {
                 Ok(plan) => plan,
                 Err(blocker) => return Ok(Err(blocker)),
@@ -2300,7 +2320,7 @@ fn plan(
         }
         Err(blocker) => return Ok(Err(*blocker)),
     };
-    if !dry_run && !fetch.refreshes() {
+    if !input.dry_run {
         if let Some(candidate) = approval_candidate(repository, &config)? {
             return Ok(Err(Blocker::ApprovalRequired {
                 candidate,
@@ -2321,7 +2341,7 @@ fn plan(
         destination,
         source,
         config: Some(config),
-        description,
+        description: input.description.clone(),
         include_file,
         registered_worktrees: repository
             .worktrees
@@ -2329,7 +2349,7 @@ fn plan(
             .map(|worktree| worktree.path.clone())
             .collect(),
         fetch,
-        dry_run,
+        dry_run: input.dry_run,
     };
     Ok(Ok(plan))
 }
@@ -2359,11 +2379,13 @@ fn plan_source(
     snapshot: &Snapshot<'_>,
     classification: Classification,
     branch: &str,
-    remote: Option<&str>,
+    input: &OperationInput,
     config: &EffectiveConfig,
     fetch: FetchIntent,
-    destination: &std::path::Path,
+    destination: &Path,
 ) -> Result<SourceResolution, Box<Blocker>> {
+    let remote = input.remote.as_deref();
+    let from = input.from.as_deref();
     match classification {
         Classification::Registered(_) => unreachable!("registered classification returned above"),
         Classification::Local => {
@@ -2382,34 +2404,25 @@ fn plan_source(
             if remote.is_some() {
                 return Err(Box::new(Blocker::UnknownRemote));
             }
-            if fetch.requested() && config.base == crate::BaseMode::Head {
-                reject_fetch(fetch, FETCH_HEAD_BASE)?;
+            match snapshot.new_branch_base(
+                config.base,
+                config.target_branch.as_deref(),
+                from,
+                fetch,
+            ) {
+                Ok(BaseResolution::Resolved(base)) => {
+                    Ok(SourceResolution::Planned(Source::New { base }))
+                }
+                Ok(BaseResolution::FetchRequired(requirement)) => {
+                    Ok(SourceResolution::FetchRequired(requirement))
+                }
+                Ok(BaseResolution::FetchNotApplicable(message)) => {
+                    Err(Box::new(Blocker::FetchNotApplicable { message }))
+                }
+                Err(error) => Err(Box::new(Blocker::BaseUnavailable {
+                    message: format!("{error:#}"),
+                })),
             }
-            if fetch.refreshes() {
-                return snapshot
-                    .fresh_fetch(config.target_branch.as_deref())
-                    .map(SourceResolution::FetchRequired)
-                    .map_err(|error| {
-                        Box::new(Blocker::BaseUnavailable {
-                            message: format!("{error:#}"),
-                        })
-                    });
-            }
-            snapshot
-                .new_branch_base(config.base, config.target_branch.as_deref())
-                .map(|resolution| match resolution {
-                    BaseResolution::Resolved(base) => {
-                        SourceResolution::Planned(Source::New { base })
-                    }
-                    BaseResolution::FetchRequired(requirement) => {
-                        SourceResolution::FetchRequired(requirement)
-                    }
-                })
-                .map_err(|error| {
-                    Box::new(Blocker::BaseUnavailable {
-                        message: format!("{error:#}"),
-                    })
-                })
         }
         Classification::Remotes(remotes) => {
             reject_fetch(fetch, FETCH_REMOTE_BRANCH)?;
@@ -2713,10 +2726,7 @@ fn revalidate(repository: &Repository, plan: &Plan) -> Result<()> {
 }
 
 fn revalidate_new(repository: &Repository, base: &git::NewBranchBase) -> Result<()> {
-    let reference = base
-        .base_ref
-        .as_ref()
-        .map_or_else(|| "HEAD".to_owned(), git::BaseRef::reference);
+    let reference = base.origin.reference();
     let actual = HistoryObservation::new(&repository.current().path)
         .commit(&reference)
         .context("the planned new-branch source is no longer available")?;
@@ -2741,8 +2751,7 @@ fn planned_effects(plan: &Plan) -> Vec<Effect> {
                 attempted: plan.fetch.refreshes(),
                 completed: plan.fetch.refreshes(),
                 details: base
-                    .base_ref
-                    .as_ref()
+                    .base_ref()
                     .map(|value| json!({"ref":value.reference()})),
             });
         }

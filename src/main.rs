@@ -53,7 +53,10 @@ enum Commands {
         /// Open the interactive picker in branch view.
         #[arg(short = 'b', long)]
         branches: bool,
-        /// Refresh the fresh base ref before creating a genuinely new branch.
+        /// Start a genuinely new branch at this branch, remote-tracking ref, or revision.
+        #[arg(long, value_name = "REF", add = ArgValueCandidates::new(completion::from_candidates))]
+        from: Option<String>,
+        /// Refresh the remote-tracking start point before creating a genuinely new branch.
         #[arg(long)]
         fetch: bool,
         /// Validate and preview without mutation.
@@ -65,7 +68,10 @@ enum Commands {
         /// Branch to create a worktree for.
         #[arg(add = ArgValueCandidates::new(completion::create_candidates))]
         branch: Option<String>,
-        /// Refresh the fresh base ref before creating a genuinely new branch.
+        /// Start a genuinely new branch at this branch, remote-tracking ref, or revision.
+        #[arg(long, value_name = "REF", add = ArgValueCandidates::new(completion::from_candidates))]
+        from: Option<String>,
+        /// Refresh the remote-tracking start point before creating a genuinely new branch.
         #[arg(long)]
         fetch: bool,
         /// Validate and preview without mutation.
@@ -271,39 +277,36 @@ fn run(cli: Cli) -> Result<()> {
         Commands::List { branches: true } => list_branches(),
         Commands::Switch {
             branch,
-            branches: _,
-            fetch,
-            dry_run,
-        } if json => machine::switch(request_mode, branch, fetch, dry_run),
-        Commands::Switch {
-            branch,
             branches,
-            fetch,
-            dry_run: false,
-            // The creation rail closes itself with its own "Created worktree"
-            // outro, so no trailing summary follows the destination here.
-        } => smart::switch(branch, branches, fetch),
-        Commands::Switch {
-            branch,
-            branches: _,
-            fetch,
-            dry_run: true,
-        } => smart::switch_dry_run(branch, fetch),
-        Commands::Create {
-            branch,
+            from,
             fetch,
             dry_run,
-        } if json => machine::create(request_mode, branch, fetch, dry_run),
+        } => {
+            if json {
+                machine::switch(request_mode, branch, from, fetch, dry_run)
+            } else if dry_run {
+                smart::switch_dry_run(branch, from.as_deref(), fetch)
+            } else {
+                smart::switch(branch, branches, from.as_deref(), fetch)
+            }
+        }
         Commands::Create {
             branch,
+            from,
             fetch,
-            dry_run: false,
-        } => smart::create(&branch.context("create requires a branch")?, fetch),
-        Commands::Create {
-            branch,
-            fetch,
-            dry_run: true,
-        } => smart::create_dry_run(&branch.context("create requires a branch")?, fetch),
+            dry_run,
+        } => {
+            if json {
+                machine::create(request_mode, branch, from, fetch, dry_run)
+            } else {
+                let branch = branch.context("create requires a branch")?;
+                if dry_run {
+                    smart::create_dry_run(&branch, from.as_deref(), fetch)
+                } else {
+                    smart::create(&branch, from.as_deref(), fetch)
+                }
+            }
+        }
         Commands::Get { property } if json => machine::get(
             request_mode,
             property.map(|p| match p {

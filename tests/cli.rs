@@ -9508,6 +9508,7 @@ fn json_exact_leaf_help_advertises_complete_operation_contracts() {
             "switch.selection_required",
             "switch.invalid_branch",
             "switch.config_invalid",
+            "switch.from_not_applicable",
             "switch.fetch_not_applicable",
             "switch.base_unavailable",
             "switch.destination_unavailable",
@@ -9539,6 +9540,7 @@ fn json_exact_leaf_help_advertises_complete_operation_contracts() {
             "create.invalid_branch",
             "create.branch_registered",
             "create.config_invalid",
+            "create.from_not_applicable",
             "create.fetch_not_applicable",
             "create.base_unavailable",
             "create.destination_unavailable",
@@ -12214,6 +12216,546 @@ fn create_defaults_to_the_invoking_head() {
             String::from_utf8_lossy(&output.stderr)
         );
         assert_eq!(git_output(&repo.main, ["rev-parse", &branch]), head);
+    }
+}
+
+#[test]
+fn create_from_local_branch_overrides_fresh_base() {
+    let repo = Repository::new();
+    add_local_origin(&repo);
+    let published = git_output(&repo.main, ["rev-parse", "origin/main"]);
+    let head = advance_local_head(&repo);
+    assert_ne!(published, head);
+    let root = repo.temp.path().join("created");
+    let xdg = config_home_with(&root, "  base: fresh\n");
+
+    let output = create_command(&repo, &xdg, &["create", "topic/from", "--from", "main"]);
+
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(git_output(&repo.main, ["rev-parse", "topic/from"]), head);
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap(),
+        format!(
+            "{}\n",
+            root.canonicalize().unwrap().join("topic/from").display()
+        )
+    );
+    assert!(String::from_utf8_lossy(&output.stderr).contains("main"));
+}
+
+#[test]
+fn create_from_resolves_local_branches_before_tags_and_accepts_revisions() {
+    let repo = Repository::new();
+    let previous = git_output(&repo.main, ["rev-parse", "HEAD"]);
+    git(&repo.main, ["tag", "--no-sign", "release"]);
+    git(
+        &repo.main,
+        ["tag", "--no-sign", "-a", "build", "-m", "build"],
+    );
+    let head = advance_local_head(&repo);
+    git(&repo.main, ["branch", "release"]);
+    let root = repo.temp.path().join("created");
+    let xdg = config_home_with(&root, "  base: fresh\n");
+
+    for (branch, from, expected) in [
+        ("local", "release", &head),
+        ("tag", "build", &previous),
+        ("oid", previous.as_str(), &previous),
+        ("head", "HEAD", &head),
+        ("relative", "HEAD~1", &previous),
+    ] {
+        let output = create_command(&repo, &xdg, &["create", branch, "--from", from]);
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(output.status.success(), "{stderr}");
+        assert_eq!(
+            String::from_utf8(output.stdout).unwrap(),
+            format!("{}\n", root.canonicalize().unwrap().join(branch).display())
+        );
+        assert!(
+            stderr.contains(&format!("--from {from:?} at {expected}")),
+            "expected {expected:?}, got {stderr:?}"
+        );
+        assert_eq!(&git_output(&repo.main, ["rev-parse", branch]), expected);
+    }
+}
+
+#[test]
+fn create_from_remote_fetch_is_exact_and_waits_for_hook_approval() {
+    let repo = Repository::new();
+    let origin = add_local_origin(&repo);
+    let stale = git_output(&repo.main, ["rev-parse", "origin/main"]);
+    let url = origin.to_str().unwrap();
+    git(&repo.main, ["remote", "add", "team/upstream", url]);
+    // Git's porcelain refuses overlapping remote names, but both can be configured.
+    git(&repo.main, ["config", "remote.team.url", url]);
+    git(&repo.main, ["fetch", "team/upstream"]);
+    git(
+        &repo.main,
+        [
+            "config",
+            "--add",
+            "remote.team/upstream.fetch",
+            "+refs/heads/main:refs/remotes/alias/main",
+        ],
+    );
+    git(
+        &repo.main,
+        ["update-ref", "refs/remotes/alias/main", &stale],
+    );
+    let advanced = advance_origin(&repo, &origin);
+    git(
+        &repo.temp.path().join("publisher"),
+        ["push", "origin", "HEAD:release"],
+    );
+    let root = repo.temp.path().join("created");
+    let xdg = config_home_with_root(&root);
+    fs::write(
+        repo.main.join(".pando.yaml"),
+        "hooks:\n  post-create:\n    - command: printf ran > hook-ran\n",
+    )
+    .unwrap();
+
+    let args = [
+        "create",
+        "topic/exact",
+        "--from",
+        "team/upstream/main",
+        "--fetch",
+    ];
+    let blocked = create_command(&repo, &xdg, &[&args[..], &["--output", "json"]].concat());
+    let body = assert_json_pure(&blocked);
+    assert!(!blocked.status.success());
+    assert_eq!(body["error"]["code"], "trust.approval_required");
+    assert_eq!(
+        body["next_steps"][0]["invocation"]["argv"],
+        serde_json::json!([
+            "pando",
+            "create",
+            "topic/exact",
+            "--from=team/upstream/main",
+            "--fetch"
+        ])
+    );
+    assert_eq!(
+        git_output(&repo.main, ["rev-parse", "team/upstream/main"]),
+        stale
+    );
+    assert!(!root.exists());
+    assert!(!xdg.path().join("pando/trust.json").exists());
+
+    let mut command = Command::cargo_bin("pando").unwrap();
+    command
+        .args(args)
+        .current_dir(&repo.main)
+        .env("XDG_CONFIG_HOME", xdg.path())
+        .env("HOME", repo.temp.path());
+    let output = run_pty_command(command, b"y\r");
+    assert!(output.status.success(), "{}", output.stderr);
+    assert!(
+        output
+            .stderr
+            .contains(&format!("--from \"team/upstream/main\" at {advanced}"))
+    );
+    let destination = root.canonicalize().unwrap().join("topic/exact");
+    assert_eq!(output.stdout, format!("{}\n", destination.display()));
+    assert_eq!(
+        fs::read_to_string(destination.join("hook-ran")).unwrap(),
+        "ran"
+    );
+    assert_eq!(
+        git_output(&repo.main, ["rev-parse", "topic/exact"]),
+        advanced
+    );
+    assert_eq!(
+        git_output(&repo.main, ["rev-parse", "team/upstream/main"]),
+        advanced
+    );
+    for untouched in ["origin/main", "alias/main"] {
+        assert_eq!(git_output(&repo.main, ["rev-parse", untouched]), stale);
+    }
+    assert_eq!(
+        git_output(
+            &repo.main,
+            ["branch", "-r", "--list", "team/upstream/release"]
+        ),
+        ""
+    );
+}
+
+#[test]
+fn explicit_from_dry_runs_name_the_pinned_start_without_fetching() {
+    let repo = Repository::new();
+    let origin = add_local_origin(&repo);
+    let stale = git_output(&repo.main, ["rev-parse", "origin/main"]);
+    assert_ne!(advance_origin(&repo, &origin), stale);
+    let root = repo.temp.path().join("created");
+    let xdg = config_home_with_root(&root);
+
+    for leaf in ["create", "switch"] {
+        let args = [
+            leaf,
+            "topic/preview",
+            "--from",
+            "origin/main",
+            "--fetch",
+            "--dry-run",
+        ];
+        let human = create_command(&repo, &xdg, &args);
+        assert!(human.status.success());
+        assert_eq!(human.stdout, b"");
+        let stderr = String::from_utf8(human.stderr).unwrap();
+        assert!(
+            stderr.contains(&format!("--from \"origin/main\" at {stale}")),
+            "{stderr}"
+        );
+        assert!(stderr.contains("Would fetch origin/main"), "{stderr}");
+
+        let json = create_command(&repo, &xdg, &[&args[..], &["--output", "json"]].concat());
+        assert!(json.status.success());
+        let body = assert_json_pure(&json);
+        assert_eq!(body["result"]["from"], "origin/main");
+        assert_eq!(body["result"]["start_point"], stale);
+        assert_eq!(body["result"]["base_ref"], "origin/main");
+        assert_eq!(
+            body["effects"][0],
+            serde_json::json!({
+                "action": "fetch_base_ref", "attempted": false, "completed": false,
+                "details": {"ref": "origin/main"}
+            })
+        );
+    }
+    assert_eq!(git_output(&repo.main, ["rev-parse", "origin/main"]), stale);
+    assert_eq!(
+        git_output(&repo.main, ["branch", "--list", "topic/preview"]),
+        ""
+    );
+    assert!(!root.exists());
+}
+
+#[test]
+fn explicit_from_refuses_existing_branches_and_inapplicable_fetches() {
+    let repo = Repository::new();
+    add_local_origin(&repo);
+    git(&repo.main, ["branch", "local-only"]);
+    git(
+        &repo.main,
+        ["update-ref", "refs/remotes/origin/remote-only", "HEAD"],
+    );
+    let root = repo.temp.path().join("created");
+    let xdg = config_home_with_root(&root);
+
+    for leaf in ["create", "switch"] {
+        for branch in ["main", "local-only", "remote-only"] {
+            let output = create_command(
+                &repo,
+                &xdg,
+                &[leaf, branch, "--from", "HEAD", "--output", "json"],
+            );
+            assert!(!output.status.success());
+            assert_eq!(
+                assert_json_pure(&output)["error"]["code"],
+                format!("{leaf}.from_not_applicable")
+            );
+        }
+        for (from, args, code, guidance) in [
+            (
+                "main",
+                &["--fetch"][..],
+                "fetch_not_applicable",
+                "never fetched",
+            ),
+            (
+                "HEAD",
+                &["--fetch"][..],
+                "fetch_not_applicable",
+                "never fetched",
+            ),
+            (
+                "origin/never-fetched",
+                &[][..],
+                "base_unavailable",
+                "--fetch",
+            ),
+            (
+                "unknown-remote/branch",
+                &[][..],
+                "base_unavailable",
+                "configured remote",
+            ),
+            (
+                "invalid-revision",
+                &[][..],
+                "base_unavailable",
+                "valid commit revision",
+            ),
+            (
+                "origin/*",
+                &["--fetch"][..],
+                "base_unavailable",
+                "name one branch",
+            ),
+        ] {
+            let argv = [leaf, "topic/rejected", "--from", from, "--output", "json"];
+            let output = create_command(&repo, &xdg, &[&argv[..], args].concat());
+            assert!(!output.status.success(), "{argv:?}");
+            let body = assert_json_pure(&output);
+            assert_eq!(body["error"]["code"], format!("{leaf}.{code}"), "{body}");
+            assert!(
+                body["error"]["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains(guidance),
+                "{body}"
+            );
+        }
+    }
+    let human = create_command(&repo, &xdg, &["switch", "--from", "HEAD"]);
+    assert!(!human.status.success());
+    assert_eq!(human.stdout, b"");
+    assert!(String::from_utf8_lossy(&human.stderr).contains("--from requires a branch"));
+    assert!(!root.exists());
+}
+
+#[test]
+fn explicit_from_json_switch_requires_approval_but_create_does_not() {
+    let repo = Repository::new();
+    add_local_origin(&repo);
+    let published = git_output(&repo.main, ["rev-parse", "origin/main"]);
+    assert_ne!(advance_local_head(&repo), published);
+    let root = repo.temp.path().join("created");
+    let xdg = config_home_with_root(&root);
+    let request = serde_json::json!({"schema_version": 1, "input": {
+        "branch": "topic/requested", "from": "origin/main"
+    }});
+    for (input, code) in [
+        (
+            serde_json::json!({"schema_version": 1, "input": {"from": "origin/main"}}),
+            "switch.from_not_applicable",
+        ),
+        (request.clone(), "switch.approval_required"),
+    ] {
+        let mut command = Command::cargo_bin("pando").unwrap();
+        command
+            .args(["switch", "--input-output", "json"])
+            .current_dir(&repo.main)
+            .env("XDG_CONFIG_HOME", xdg.path())
+            .env("HOME", repo.temp.path());
+        let output = run_raw_json_command(command, &serde_json::to_vec(&input).unwrap());
+        assert!(!output.status.success());
+        assert_eq!(assert_json_pure(&output)["error"]["code"], code);
+        assert!(!root.exists());
+    }
+
+    let output = json_create_request(&repo, &xdg, &request);
+    assert!(output.status.success());
+    let body = assert_json_pure(&output);
+    assert_eq!(body["result"]["from"], "origin/main");
+    assert_eq!(body["result"]["base_ref"], "origin/main");
+    assert_eq!(body["result"]["start_point"], published);
+    assert_eq!(
+        git_output(&repo.main, ["rev-parse", "topic/requested"]),
+        published
+    );
+
+    let mixed = create_command(
+        &repo,
+        &xdg,
+        &["create", "--input-output", "json", "--from", "HEAD"],
+    );
+    assert!(!mixed.status.success());
+    assert_eq!(
+        assert_json_pure(&mixed)["error"]["code"],
+        "json.invalid_request"
+    );
+}
+
+#[test]
+fn explicit_from_switch_creates_after_confirmation() {
+    let repo = Repository::new();
+    let origin = add_local_origin(&repo);
+    let stale = git_output(&repo.main, ["rev-parse", "origin/main"]);
+    let advanced = advance_origin(&repo, &origin);
+    assert_ne!(stale, advanced);
+    let root = repo.temp.path().join("created");
+    let xdg = config_home_with_root(&root);
+    let mut command = Command::cargo_bin("pando").unwrap();
+    command
+        .args([
+            "switch",
+            "topic/confirmed",
+            "--from",
+            "origin/main",
+            "--fetch",
+        ])
+        .current_dir(&repo.main)
+        .env("XDG_CONFIG_HOME", xdg.path())
+        .env("HOME", repo.temp.path());
+    let output = run_pty_command(command, b"y\r");
+
+    assert!(output.status.success(), "{}", output.stderr);
+    assert_eq!(
+        output.stdout,
+        format!(
+            "{}\n",
+            root.canonicalize()
+                .unwrap()
+                .join("topic/confirmed")
+                .display()
+        )
+    );
+    let stderr = console::strip_ansi_codes(&output.stderr);
+    assert!(
+        stderr.contains(&format!("--from \"origin/main\" at {advanced}")),
+        "{stderr}"
+    );
+    assert_eq!(
+        git_output(&repo.main, ["rev-parse", "topic/confirmed"]),
+        advanced
+    );
+}
+
+#[test]
+fn explicit_from_switch_refuses_a_source_moved_at_confirmation() {
+    let repo = Repository::new();
+    let prior = git_output(&repo.main, ["rev-parse", "HEAD"]);
+    git(&repo.main, ["branch", "source"]);
+    let next = advance_local_head(&repo);
+    let root = repo.temp.path().join("created");
+    let xdg = config_home_with_root(&root);
+    let mut command = Command::cargo_bin("pando").unwrap();
+    command
+        .args(["switch", "topic/stale", "--from", "source"])
+        .current_dir(&repo.main)
+        .env("XDG_CONFIG_HOME", xdg.path())
+        .env("HOME", repo.temp.path());
+    let PtySession {
+        mut child,
+        mut master_writer,
+        mut master_reader,
+    } = start_pty_command(
+        command,
+        Winsize {
+            ws_row: 24,
+            ws_col: 240,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        },
+    );
+    let (prompt_sender, prompt_receiver) = std::sync::mpsc::channel();
+    let reader = thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let mut buffer = [0; 1024];
+        let mut prompt_sender = Some(prompt_sender);
+        while let Ok(read @ 1..) = master_reader.read(&mut buffer) {
+            bytes.extend_from_slice(&buffer[..read]);
+            if bytes
+                .windows(b"Create this branch and worktree?".len())
+                .any(|window| window == b"Create this branch and worktree?")
+            {
+                if let Some(sender) = prompt_sender.take() {
+                    let _ = sender.send(());
+                }
+            }
+        }
+        bytes
+    });
+    if prompt_receiver
+        .recv_timeout(Duration::from_secs(10))
+        .is_err()
+    {
+        let _ = child.kill();
+        let output = finish_pty_command(child, reader);
+        panic!("confirmation did not appear: {}", output.stderr);
+    }
+    git(
+        &repo.main,
+        ["update-ref", "refs/heads/source", &next, &prior],
+    );
+    master_writer.write_all(b"y\r").unwrap();
+    drop(master_writer);
+    let output = finish_pty_command(child, reader);
+
+    assert!(!output.status.success(), "{}", output.stderr);
+    assert_eq!(output.stdout, "");
+    let stderr = console::strip_ansi_codes(&output.stderr);
+    assert!(
+        stderr.contains(&format!("--from \"source\" at {prior}")),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("confirmed --from start point changed"),
+        "{stderr}"
+    );
+    assert_eq!(
+        git_output(&repo.main, ["branch", "--list", "topic/stale"]),
+        ""
+    );
+    assert!(!root.exists());
+}
+
+#[test]
+fn explicit_from_create_revalidates_the_revision_after_planning() {
+    let repo = Repository::new();
+    git(&repo.main, ["tag", "--no-sign", "starting-point"]);
+    let next = advance_local_head(&repo);
+    let root = repo.temp.path().join("created");
+    let xdg = config_home_with_root(&root);
+    let fake_bin = repo.temp.path().join("source-race-bin");
+    fs::create_dir(&fake_bin).unwrap();
+    let fake_git = fake_bin.join("git");
+    fs::write(
+        &fake_git,
+        "#!/bin/sh\ncase \"$*\" in\n  'rev-parse --verify --end-of-options starting-point^{commit}')\n    if [ -f \"$RESOLVED\" ]; then\n      \"$REAL_GIT\" update-ref refs/tags/starting-point \"$NEXT\" || exit\n    fi\n    : > \"$RESOLVED\"\n    ;;\nesac\nexec \"$REAL_GIT\" \"$@\"\n",
+    )
+    .unwrap();
+    fs::set_permissions(&fake_git, fs::Permissions::from_mode(0o755)).unwrap();
+    let mut command = Command::cargo_bin("pando").unwrap();
+    command
+        .args(["create", "--input-output", "json"])
+        .current_dir(&repo.main)
+        .env("XDG_CONFIG_HOME", xdg.path())
+        .env("HOME", repo.temp.path())
+        .env("PATH", &fake_bin)
+        .env("REAL_GIT", find_executable("git"))
+        .env("RESOLVED", repo.temp.path().join("resolved"))
+        .env("NEXT", &next);
+    let output = run_raw_json_command(
+        command,
+        br#"{"schema_version":1,"input":{"branch":"topic/stale","from":"starting-point"}}"#,
+    );
+    assert!(!output.status.success());
+    let body = assert_json_pure(&output);
+    assert_eq!(body["error"]["code"], "create.plan_stale");
+    assert_eq!(body["effects"][0]["attempted"], false);
+    assert_eq!(
+        git_output(&repo.main, ["rev-parse", "starting-point"]),
+        next
+    );
+    assert_eq!(
+        git_output(&repo.main, ["branch", "--list", "topic/stale"]),
+        ""
+    );
+    assert!(!root.exists());
+}
+
+#[test]
+fn explicit_from_completion_offers_local_and_remote_qualified_candidates() {
+    let repo = Repository::new();
+    add_local_origin(&repo);
+    for leaf in ["create", "switch"] {
+        let candidates = complete(&repo.main, &["pando", leaf, "topic/new", "--from", ""]);
+        assert!(
+            candidates.iter().any(|item| item == "main"),
+            "{candidates:?}"
+        );
+        assert!(
+            candidates.iter().any(|item| item == "origin/main"),
+            "{candidates:?}"
+        );
     }
 }
 

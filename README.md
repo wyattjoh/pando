@@ -100,7 +100,9 @@ Branch resolution is local and has no implicit fetch:
 
 New branches start where `worktrees.base` says. Under the default `head` that is the invoking worktree's committed `HEAD`, including when it is detached. Under `fresh` it is the remote-tracking ref of the configured `worktrees.target-branch`, or of the branch named by the remote's `origin/HEAD` when no target branch is set; the confirmation, the `create` announcement, and both dry runs name that base and its commit. Nothing is fetched implicitly: `fresh` reads the tracking ref exactly as it stands, and a base that resolves to nothing or was never fetched is a hard error naming the fix.
 
-`pando switch --fetch` and `pando create --fetch` refresh exactly the resolved base ref before branching. The flag is an error when the effective base is `head`, or when the branch resolves to an existing worktree, local branch, or remote branch, so a misplaced flag never silently does nothing.
+`pando switch <branch> --from <ref>` and `pando create <branch> --from <ref>` override the configured starting point for a genuinely new branch. An exact local branch wins over a same-named tag; otherwise Pando tries a remote-qualified branch on a configured remote, then a commit revision such as a tag, commit ID, or `HEAD`.
+
+`--fetch` refreshes exactly one remote-tracking start point (`--from <remote>/<branch>` or the configured `fresh` base), after any required post-create hook approval. A dry run reports the fetch without attempting it.
 
 Staged, unstaged, and untracked changes stay in the source worktree and produce a warning; they are not copied. Git validates names before prompting or mutation. Bare repositories may switch among existing linked worktrees, but cannot create new ones.
 

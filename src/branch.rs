@@ -7,7 +7,7 @@ use anyhow::{Context, Result, bail};
 use crate::{
     BaseMode, Worktree,
     config::GenerationSource,
-    git::{self, BaseRef, NewBranchBase, PushPlan, Repository},
+    git::{self, BaseRef, HistoryObservation, NewBranchBase, PushPlan, Repository, StartOrigin},
     worktree_for_branch,
 };
 
@@ -51,7 +51,9 @@ impl<'repository> Snapshot<'repository> {
         let facts = git::observe_branch_refs(&repository.current().path)?;
         let mut remotes_by_branch: HashMap<String, Vec<String>> = HashMap::new();
         for remote_branch in &facts.remote_branches {
-            let Some((_, branch)) = remote_branch.split_once('/') else {
+            let Some((_, branch)) = configured_remote(&facts.remotes, remote_branch)
+                .or_else(|| remote_branch.split_once('/'))
+            else {
                 continue;
             };
             remotes_by_branch
@@ -238,31 +240,63 @@ impl<'repository> Snapshot<'repository> {
         &self,
         mode: BaseMode,
         configured_target: Option<&str>,
+        from: Option<&str>,
+        fetch: FetchIntent,
     ) -> Result<BaseResolution> {
-        if mode == BaseMode::Head {
-            return Ok(BaseResolution::Resolved(NewBranchBase {
-                commit: self.head_commit.clone(),
-                base_ref: None,
-                fetch_output: None,
-            }));
+        let origin = match from {
+            Some(spec) => self.classify_start(spec),
+            None if mode == BaseMode::Head => StartOrigin::InvokingHead,
+            None => StartOrigin::RemoteTracking(self.fresh_base_ref(configured_target)?),
+        };
+        let commit = match &origin {
+            StartOrigin::InvokingHead => self.head_commit.clone(),
+            StartOrigin::LocalBranch(branch) => self.local_commits[branch].clone(),
+            StartOrigin::RemoteTracking(base_ref) => {
+                let reference = base_ref.reference();
+                // Do not allow fetch-refspec syntax in the branch slot.
+                if base_ref.branch.contains(['*', ':']) {
+                    bail!("invalid remote-tracking start point {reference:?}; name one branch without refspec syntax");
+                }
+                match self.remote_commit(&reference) {
+                    Some(commit) if !fetch.refreshes() => commit.to_owned(),
+                    _ => return Ok(BaseResolution::FetchRequired(ExactFetch { base_ref: base_ref.clone() })),
+                }
+            }
+            StartOrigin::Revision(spec) => HistoryObservation::new(&self.repository.current().path)
+                .commit(spec)
+                .with_context(|| format!(
+                    "start point {spec:?} is unavailable; use a local branch, a valid commit revision, or <remote>/<branch> on a configured remote"
+                ))?,
+        };
+        if fetch.requested() {
+            let message = match origin {
+                StartOrigin::InvokingHead => Some(fetch_rejection(FETCH_HEAD_BASE)),
+                StartOrigin::LocalBranch(_) => Some("--fetch requires a remote-tracking start point; a local branch passed to --from is never fetched".into()),
+                StartOrigin::Revision(_) => Some("--fetch requires a remote-tracking start point; a revision passed to --from is never fetched".into()),
+                StartOrigin::RemoteTracking(_) => None,
+            };
+            if let Some(message) = message {
+                return Ok(BaseResolution::FetchNotApplicable(message));
+            }
         }
-        let base_ref = self.fresh_base_ref(configured_target)?;
-        let reference = base_ref.reference();
-        Ok(match self.remote_commits.get(&reference) {
-            Some(commit) => BaseResolution::Resolved(NewBranchBase {
-                commit: commit.clone(),
-                base_ref: Some(base_ref),
-                fetch_output: None,
-            }),
-            None => BaseResolution::FetchRequired(ExactFetch { base_ref }),
-        })
+        Ok(BaseResolution::Resolved(NewBranchBase {
+            commit,
+            origin,
+            fetch_output: None,
+        }))
     }
 
-    /// Selects the exact ref an explicitly authorized fresh-base fetch refreshes.
-    pub(crate) fn fresh_fetch(&self, configured_target: Option<&str>) -> Result<ExactFetch> {
-        Ok(ExactFetch {
-            base_ref: self.fresh_base_ref(configured_target)?,
-        })
+    fn classify_start(&self, spec: &str) -> StartOrigin {
+        if self.local_commit(spec).is_some() {
+            return StartOrigin::LocalBranch(spec.to_owned());
+        }
+        if let Some((remote, branch)) = configured_remote(&self.remotes, spec) {
+            return StartOrigin::RemoteTracking(BaseRef {
+                remote: remote.into(),
+                branch: branch.into(),
+            });
+        }
+        StartOrigin::Revision(spec.to_owned())
     }
 
     fn fresh_base_ref(&self, configured_target: Option<&str>) -> Result<BaseRef> {
@@ -277,6 +311,16 @@ impl<'repository> Snapshot<'repository> {
             branch,
         })
     }
+}
+
+fn configured_remote<'a>(remotes: &'a [String], spec: &'a str) -> Option<(&'a str, &'a str)> {
+    remotes
+        .iter()
+        .filter_map(|remote| {
+            let branch = spec.strip_prefix(remote.as_str())?.strip_prefix('/')?;
+            (!branch.is_empty()).then_some((remote.as_str(), branch))
+        })
+        .max_by_key(|(remote, _)| remote.len())
 }
 
 /// Origin of a target selected from a snapshot.
@@ -299,11 +343,38 @@ pub(crate) struct MergeTarget {
     pub(crate) target_commit: String,
 }
 
-/// A pure new-branch base resolution from one snapshot epoch.
+/// Whether the caller requested the only network mutation supported by planning.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum FetchIntent {
+    None,
+    Refresh,
+    Preview,
+}
+
+impl FetchIntent {
+    pub(crate) const fn new(fetch: bool, dry_run: bool) -> Self {
+        match (fetch, dry_run) {
+            (false, _) => Self::None,
+            (true, false) => Self::Refresh,
+            (true, true) => Self::Preview,
+        }
+    }
+
+    pub(crate) const fn requested(self) -> bool {
+        !matches!(self, Self::None)
+    }
+
+    pub(crate) const fn refreshes(self) -> bool {
+        matches!(self, Self::Refresh)
+    }
+}
+
+/// A new-branch base resolution from one snapshot epoch.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum BaseResolution {
     Resolved(NewBranchBase),
     FetchRequired(ExactFetch),
+    FetchNotApplicable(String),
 }
 
 /// The exact ref mutation required before the complete plan can be rebuilt.
@@ -331,11 +402,15 @@ pub(crate) const FETCH_HEAD_BASE: &str =
 
 pub(crate) fn reject_fetch(inapplicable: bool, because: &str) -> Result<()> {
     if inapplicable {
-        bail!(
-            "a base-ref fetch only applies to a genuinely new branch on a 'fresh' base, but {because}"
-        );
+        bail!(fetch_rejection(because));
     }
     Ok(())
+}
+
+fn fetch_rejection(because: &str) -> String {
+    format!(
+        "a base-ref fetch only applies to a genuinely new branch on a 'fresh' base, but {because}"
+    )
 }
 
 /// A push plan or the explicit adapter decision needed to complete one.
@@ -351,7 +426,9 @@ mod tests {
 
     use tempfile::TempDir;
 
-    use super::{BaseResolution, Classification, PushResolution, Snapshot, TargetSource};
+    use super::{
+        BaseResolution, Classification, FetchIntent, PushResolution, Snapshot, TargetSource,
+    };
     use crate::{
         BaseMode, Condition, Worktree, WorktreeKind, config::GenerationSource,
         git::RepositoryObservation,
@@ -507,10 +584,10 @@ mod tests {
             .expect("repository observation");
         let snapshot = Snapshot::observe(&repository).expect("snapshot observation");
         let head = snapshot
-            .new_branch_base(BaseMode::Head, None)
+            .new_branch_base(BaseMode::Head, None, None, FetchIntent::None)
             .expect("head base");
         let fresh = snapshot
-            .new_branch_base(BaseMode::Fresh, None)
+            .new_branch_base(BaseMode::Fresh, None, None, FetchIntent::None)
             .expect("fresh base");
         let BaseResolution::Resolved(head) = head else {
             panic!("head must resolve locally");
@@ -526,13 +603,13 @@ mod tests {
         );
         assert_eq!(
             snapshot
-                .new_branch_base(BaseMode::Head, None)
+                .new_branch_base(BaseMode::Head, None, None, FetchIntent::None)
                 .expect("pinned head base"),
             BaseResolution::Resolved(head)
         );
         assert_eq!(
             snapshot
-                .new_branch_base(BaseMode::Fresh, None)
+                .new_branch_base(BaseMode::Fresh, None, None, FetchIntent::None)
                 .expect("pinned fresh base"),
             BaseResolution::Resolved(fresh)
         );
@@ -547,7 +624,7 @@ mod tests {
         let snapshot = Snapshot::observe(&repository).expect("snapshot observation");
 
         let resolution = snapshot
-            .new_branch_base(BaseMode::Fresh, Some("release"))
+            .new_branch_base(BaseMode::Fresh, Some("release"), None, FetchIntent::None)
             .expect("typed base resolution");
         let BaseResolution::FetchRequired(requirement) = resolution else {
             panic!("missing ref must require a fetch");

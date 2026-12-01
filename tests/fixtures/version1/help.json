@@ -930,6 +930,7 @@
         "switch.selection_required",
         "switch.invalid_branch",
         "switch.config_invalid",
+        "switch.from_not_applicable",
         "switch.fetch_not_applicable",
         "switch.base_unavailable",
         "switch.destination_unavailable",
@@ -967,6 +968,13 @@
               "fetch": {
                 "default": false,
                 "type": "boolean"
+              },
+              "from": {
+                "default": null,
+                "type": [
+                  "string",
+                  "null"
+                ]
               },
               "remote": {
                 "default": null,
@@ -1251,6 +1259,12 @@
               "destination": {
                 "$ref": "#/$defs/BytePath"
               },
+              "from": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
               "kind": {
                 "type": "string"
               },
@@ -1285,6 +1299,12 @@
               },
               "destination": {
                 "$ref": "#/$defs/BytePath"
+              },
+              "from": {
+                "type": [
+                  "string",
+                  "null"
+                ]
               },
               "kind": {
                 "type": [
@@ -1329,6 +1349,12 @@
               },
               "destination": {
                 "$ref": "#/$defs/BytePath"
+              },
+              "from": {
+                "type": [
+                  "string",
+                  "null"
+                ]
               },
               "kind": {
                 "type": [
@@ -1831,6 +1857,7 @@
         "create.invalid_branch",
         "create.branch_registered",
         "create.config_invalid",
+        "create.from_not_applicable",
         "create.fetch_not_applicable",
         "create.base_unavailable",
         "create.destination_unavailable",
@@ -1874,6 +1901,13 @@
               "fetch": {
                 "default": false,
                 "type": "boolean"
+              },
+              "from": {
+                "default": null,
+                "type": [
+                  "string",
+                  "null"
+                ]
               },
               "remote": {
                 "default": null,
@@ -2158,6 +2192,12 @@
               "destination": {
                 "$ref": "#/$defs/BytePath"
               },
+              "from": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
               "kind": {
                 "type": "string"
               },
@@ -2192,6 +2232,12 @@
               },
               "destination": {
                 "$ref": "#/$defs/BytePath"
+              },
+              "from": {
+                "type": [
+                  "string",
+                  "null"
+                ]
               },
               "kind": {
                 "type": [
@@ -2236,6 +2282,12 @@
               },
               "destination": {
                 "$ref": "#/$defs/BytePath"
+              },
+              "from": {
+                "type": [
+                  "string",
+                  "null"
+                ]
               },
               "kind": {
                 "type": [

@@ -1073,7 +1073,7 @@ fn discover_branch_refs(cwd: &Path) -> Result<(Vec<BranchRecord>, Vec<String>)> 
         cwd,
         [
             "for-each-ref",
-            "--format=%(objectname)%00%(refname:short)%00%(upstream:short)%00",
+            "--format=%(objectname)%00%(refname:lstrip=2)%00%(upstream:short)%00",
             "refs/heads",
         ],
     )
@@ -1124,7 +1124,7 @@ fn parse_completion_branch_names(bytes: &[u8]) -> CompletionBranchNames {
     CompletionBranchNames { local, remote }
 }
 
-/// Parses NUL-delimited `<objectname>\0<refname:short>\0<upstream:short>\0` records.
+/// Parses NUL-delimited `<objectname>\0<refname:lstrip=2>\0<upstream:short>\0` records.
 fn parse_branch_refs(bytes: &[u8]) -> (Vec<BranchRecord>, Vec<String>) {
     let mut records = Vec::new();
     let mut excluded = Vec::new();
@@ -1417,10 +1417,10 @@ fn configured_remote_urls(cwd: &Path) -> Result<(Vec<String>, HashMap<String, St
     Ok((remotes, remote_urls))
 }
 
-/// The remote-tracking ref a `fresh` new branch is cut from.
+/// The remote-tracking ref a new branch is cut from.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct BaseRef {
-    /// The remote that owns the ref, always `origin`.
+    /// The remote that owns the ref.
     pub(crate) remote: String,
     /// The target branch name on that remote.
     pub(crate) branch: String,
@@ -1439,10 +1439,38 @@ impl BaseRef {
 pub(crate) struct NewBranchBase {
     /// The commit the branch starts at.
     pub(crate) commit: String,
-    /// The remote-tracking ref the commit came from, absent in `head` mode.
-    pub(crate) base_ref: Option<BaseRef>,
+    /// The source whose identity must still match before creation.
+    pub(crate) origin: StartOrigin,
     /// Git's captured output from an explicit `--fetch`, when one ran.
     pub(crate) fetch_output: Option<String>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum StartOrigin {
+    InvokingHead,
+    LocalBranch(String),
+    RemoteTracking(BaseRef),
+    Revision(String),
+}
+
+impl StartOrigin {
+    pub(crate) fn reference(&self) -> String {
+        match self {
+            Self::InvokingHead => "HEAD".into(),
+            Self::LocalBranch(branch) => format!("refs/heads/{branch}"),
+            Self::RemoteTracking(base) => format!("refs/remotes/{}", base.reference()),
+            Self::Revision(spec) => spec.clone(),
+        }
+    }
+}
+
+impl NewBranchBase {
+    pub(crate) fn base_ref(&self) -> Option<&BaseRef> {
+        match &self.origin {
+            StartOrigin::RemoteTracking(base) => Some(base),
+            _ => None,
+        }
+    }
 }
 
 /// Fetches exactly the one base ref, leaving every other remote-tracking ref alone.
@@ -1457,7 +1485,16 @@ fn fetch_base_ref(cwd: &Path, base: &BaseRef) -> Result<String> {
     );
     run_lifecycle_git(
         cwd,
-        &["fetch", &base.remote, &refspec],
+        &[
+            "fetch",
+            "--no-tags",
+            "--no-prune",
+            "--no-recurse-submodules",
+            "--refmap=",
+            "--",
+            &base.remote,
+            &refspec,
+        ],
         &format!("fetch of {}", base.reference()),
         LifecycleOutput::Captured,
     )
@@ -1511,7 +1548,12 @@ fn head_commit_observed(cwd: &Path) -> Result<String> {
 fn branch_commit_observed(cwd: &Path, branch: &str) -> Result<String> {
     git_stdout(
         cwd,
-        ["rev-parse", "--verify", &format!("{branch}^{{commit}}")],
+        [
+            "rev-parse",
+            "--verify",
+            "--end-of-options",
+            &format!("{branch}^{{commit}}"),
+        ],
     )
     .with_context(|| format!("failed to resolve branch {branch:?}"))
 }
