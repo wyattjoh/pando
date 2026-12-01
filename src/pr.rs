@@ -15,7 +15,9 @@ use std::{
 use cliclack::confirm;
 use console::{Key, Term};
 
-use crate::branch::{TargetError, TargetSelection, TargetSource};
+use crate::branch::{
+    PullRequestBaseError, PullRequestRepositories, TargetError, TargetSelection, TargetSource,
+};
 
 mod provider;
 
@@ -285,40 +287,15 @@ fn execute(
     let config = crate::config::EffectiveConfig::load(&repo)?;
     let snapshot = crate::branch::Snapshot::observe(&repo)?;
     let head = repo.current_branch()?.to_owned();
-    let TargetSelection {
-        branch: base,
-        source: base_source,
-    } = match snapshot.select_target(
+    let base_selection = match snapshot.pull_request_base(
         requested_base,
         &head,
         config.target_branch.as_deref(),
         config.target_branch_source,
     ) {
         Ok(selection) => selection,
-        Err(TargetError::Invalid(error)) => {
-            return fail(json_mode, "pr.invalid_base", &format!("{error:#}"));
-        }
-        Err(TargetError::ParentUnavailable(error)) => {
-            return fail(json_mode, "pr.parent_unavailable", &error.message("--base"));
-        }
+        Err(error) => return Ok(base_failure(error)),
     };
-    if head == base {
-        return fail(
-            json_mode,
-            "pr.invalid_source",
-            "current branch cannot also be the pull request base",
-        );
-    }
-    let local_base_commit = snapshot.local_commit(&base);
-    if local_base_commit.is_none() && !snapshot.has_remote_branch(&base) {
-        return fail(
-            json_mode,
-            "pr.invalid_base",
-            &format!(
-                "pull request base {base:?} is neither a local nor a fetched remote-tracking branch"
-            ),
-        );
-    }
     let metadata_required = title.is_none() || body.is_none();
     if metadata_required {
         let Some(generator) = config.pr_generation.command.as_ref() else {
@@ -369,27 +346,19 @@ fn execute(
         }
         Err(error) => return fail(json_mode, "pr.remote_selection", &format!("{error:#}")),
     };
-    let (base_remote, base_commit) = if let (Some(commit), Some(upstream)) =
-        (local_base_commit, snapshot.upstream_remote(&base)?)
-    {
-        (upstream, commit)
-    } else if let Some(commit) = snapshot.remote_branch_commit(&push_plan.remote, &base) {
-        (
-            push_plan.remote.clone(),
-            local_base_commit.unwrap_or(commit),
-        )
-    } else {
-        return fail(
-            json_mode,
-            "pr.base_unpublished",
-            &format!(
-                "pull request base {base:?} has no upstream or remote-tracking ref on head remote {:?}; publish the base there with 'git push <head-remote> <base-branch>', or configure its upstream on another remote",
-                push_plan.remote
-            ),
-        );
+    let PullRequestRepositories {
+        base_remote,
+        base_url,
+        head_url,
+        base_commit,
+    } = match snapshot.pull_request_repositories(&base_selection, &push_plan) {
+        Ok(repositories) => repositories,
+        Err(error) => return Ok(base_failure(error)),
     };
-    let base_url = snapshot.remote_url(&base_remote)?;
-    let head_url = snapshot.remote_url(&push_plan.remote)?;
+    let TargetSelection {
+        branch: base,
+        source: base_source,
+    } = base_selection;
     let mut resolved_provider =
         match provider::resolve(config.pr_provider, base_url, head_url, &head) {
             Ok(provider) => provider,
@@ -1114,6 +1083,39 @@ fn failure(code: &'static str, message: &str, context: PrContext) -> PrOutcome {
         diagnostics: Vec::new(),
         recovery: Vec::new(),
     }
+}
+
+fn base_failure(error: PullRequestBaseError) -> PrOutcome {
+    let (code, message) = match error {
+        PullRequestBaseError::Target(TargetError::Invalid(error)) => {
+            ("pr.invalid_base", format!("{error:#}"))
+        }
+        PullRequestBaseError::Target(TargetError::ParentUnavailable(error)) => {
+            ("pr.parent_unavailable", error.message("--base"))
+        }
+        PullRequestBaseError::SameAsHead => (
+            "pr.invalid_source",
+            "current branch cannot also be the pull request base".into(),
+        ),
+        PullRequestBaseError::Unknown(branch) => (
+            "pr.invalid_base",
+            format!(
+                "pull request base {branch:?} is neither a local nor a fetched remote-tracking branch"
+            ),
+        ),
+        PullRequestBaseError::Unpublished { branch, remote } => (
+            "pr.base_unpublished",
+            format!(
+                "pull request base {branch:?} has no fetched tracking ref on remote {remote:?}; publish the base there with `git push -- {} {}`, or configure its upstream on another remote where that branch is published",
+                crate::protocol::shell_quote(&remote),
+                crate::protocol::shell_quote(&branch),
+            ),
+        ),
+        PullRequestBaseError::RemoteUnavailable(error) => {
+            ("pr.remote_selection", format!("{error:#}"))
+        }
+    };
+    failure(code, &message, PrContext::default())
 }
 
 #[allow(clippy::unnecessary_wraps)]

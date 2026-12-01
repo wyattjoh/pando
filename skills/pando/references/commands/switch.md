@@ -114,8 +114,10 @@ example `from branch "origin/main" at <commit>`.
 
 `--from <REF>` overrides `worktrees.base` for a genuinely new branch.
 An existing remote-tracking branch wins over a same-named local branch or
-tag, even when its remote is no longer configured. Use `refs/heads/<branch>`
-to explicitly select that local branch. Without a matching tracking ref, an
+tag. Both `<remote>/<branch>` and `refs/remotes/<remote>/<branch>` require a
+configured remote. An orphaned tracking ref returns `switch.base_unavailable`
+or `create.base_unavailable` rather than selecting a same-named local branch.
+Use `refs/heads/<branch>` to explicitly select that local branch. Without a matching tracking ref, an
 exact local branch wins over a same-named tag. Pando otherwise accepts any Git
 revision that resolves to a commit, such as an annotated tag, a commit ID,
 `HEAD`, or `HEAD~1`. Only an unresolved `<remote>/<branch>` on a configured
@@ -139,9 +141,9 @@ remote-tracking ref, after any required post-create hook approval. It
 works with `--from <remote>/<branch>` regardless of the configured base
 mode, or with the default start selected by `worktrees.base: fresh` when
 `--from` is omitted. Local branches and revisions passed to `--from` are
-never fetched, and a tracking ref with no configured remote cannot be
-refreshed. A remote-tracking start on a configured remote that has not been
-fetched is an error with guidance to use `--fetch`. Dry runs use the current
+never fetched. A remote-tracking start on a configured remote that has not
+been fetched is an error with guidance to use `--fetch`. Human mode shows
+timed progress for the fetch after any required approval. Dry runs use the current
 local commit and report the fetch without attempting it.
 
 Staged/unstaged/untracked changes stay in the source

@@ -4,8 +4,8 @@ use crate::{config::HookPhase, git::LifecycleOutput, hook_approval, render, ui};
 
 use super::{
     MergeError, MergeInput, MergeOutcome, MergeOutcomeContext, MergePlan, MergeResult,
-    merge_approval_context, merge_preflight_outcome, merge_trust_recovery, plan_merge,
-    run_prepared_merge,
+    merge_approval_context, merge_machine::IntegrationRecovery, merge_preflight_outcome,
+    merge_trust_recovery, plan_merge, run_prepared_merge,
 };
 
 /// Policy for local changes at the journaled merge boundary.
@@ -339,10 +339,10 @@ pub(crate) fn prepare(request: MergeRequest) -> Preparation {
 }
 
 fn next_requirement(plan: &MergePlan) -> Result<Option<PendingRequirement>> {
-    if !plan.context.cleanup_pending && plan.squash.approval_required() {
-        return Ok(Some(PendingRequirement::SquashGenerator));
-    }
-    if !plan.context.cleanup_pending {
+    if plan.integration == IntegrationRecovery::Unvalidated {
+        if plan.squash.approval_required() {
+            return Ok(Some(PendingRequirement::SquashGenerator));
+        }
         if let hook_approval::Evaluation::ApprovalRequired(candidate) = hook_approval::evaluate(
             &plan.repository,
             HookPhase::PreMerge,

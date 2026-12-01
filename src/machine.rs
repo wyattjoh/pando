@@ -146,8 +146,14 @@ fn resolve(
         input.fetch = fetch;
         input.from = from;
     }
-    let prepared =
-        crate::worktree_plan::prepare(intent, &input, intent == Intent::Create, None, None);
+    let prepared = crate::worktree_plan::prepare(
+        intent,
+        &input,
+        intent == Intent::Create,
+        None,
+        None,
+        crate::worktree_plan::Delivery::Captured,
+    );
     let outcome = crate::worktree_plan::finish_noninteractive(prepared);
     let failed = outcome.result.is_err();
     emit(

@@ -145,7 +145,7 @@ fn plan_dry_run(branch: &str, intent: Intent, from: Option<&str>, fetch: bool) -
         dry_run: true,
         description: None,
     };
-    match worktree_plan::prepare(intent, &input, false, None, None) {
+    match worktree_plan::prepare(intent, &input, false, None, None, Delivery::Human) {
         Preparation::RemoteSelection { destination, .. } => ui::finish(format!(
             "Would create a worktree for {branch} at {}; no changes made.",
             destination.display()
@@ -1299,6 +1299,7 @@ fn resolve_and_switch(
             authorize_new,
             setup_decision,
             confirmed_start.as_ref(),
+            Delivery::Human,
         ) {
             Preparation::RemoteSelection { remotes, .. } => {
                 input.remote = Some(choose_remote(&remotes, branch)?);

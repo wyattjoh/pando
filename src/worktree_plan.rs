@@ -670,6 +670,7 @@ pub(crate) fn prepare(
     authorize_new: bool,
     setup_decision: Option<SetupRecoveryDecision>,
     confirmed_start: Option<&ConfirmedStart>,
+    delivery: Delivery,
 ) -> Preparation {
     let failure = |code: &str, message: String| {
         Preparation::Complete(OperationOutcome {
@@ -791,7 +792,15 @@ pub(crate) fn prepare(
             Ok(snapshot) => snapshot,
             Err(error) => return failure("repository.invalid", format!("{error:#}")),
         };
-        plan(&repository, &snapshot, intent, &branch, input, fetch)
+        plan(
+            &repository,
+            &snapshot,
+            intent,
+            &branch,
+            input,
+            fetch,
+            delivery,
+        )
     };
     let stale_start = || {
         let message = "the confirmed --from start point changed before worktree creation; \
@@ -2314,6 +2323,7 @@ fn plan(
     branch: &str,
     input: &OperationInput,
     fetch: FetchIntent,
+    delivery: Delivery,
 ) -> Result<Result<Plan, Blocker>> {
     if let Some(plan) = registered_plan(repository, intent, branch, input, fetch) {
         return Ok(plan);
@@ -2392,8 +2402,17 @@ fn plan(
                     destination,
                 }));
             }
-            let output = git::RefMutation::new(&repository.current().path)
-                .fetch_base_ref(&requirement.base_ref)?;
+            let reference = requirement.base_ref.reference();
+            let output = ui::run_timed(
+                delivery == Delivery::Human,
+                &format!("Fetching {reference}..."),
+                &format!("Fetched {reference}"),
+                &format!("Failed to fetch {reference}"),
+                |_| {
+                    git::RefMutation::new(&repository.current().path)
+                        .fetch_base_ref(&requirement.base_ref)
+                },
+            )?;
             let refreshed_repository =
                 RepositoryObservation::new(&repository.current().path).repository()?;
             let refreshed_snapshot = Snapshot::observe(&refreshed_repository)?;
@@ -2404,6 +2423,7 @@ fn plan(
                 branch,
                 input,
                 FetchIntent::None,
+                delivery,
             )? {
                 Ok(plan) => plan,
                 Err(blocker) => return Ok(Err(blocker)),

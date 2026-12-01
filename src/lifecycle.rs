@@ -1234,6 +1234,16 @@ fn plan_merge(
         in_place,
     )?;
     let cleanup_pending = integration == merge_machine::IntegrationRecovery::Completed;
+    let validation_pending_integration =
+        integration == merge_machine::IntegrationRecovery::ValidatedPendingFastForward;
+    if validation_pending_integration
+        && (rebase_active || dirty || repository.current_branch().ok() != Some(source.as_str()))
+    {
+        return Err(preflight(
+            PreflightFailureKind::StalePlan,
+            "the topic worktree no longer matches the validated checkout; restore it or reconcile the lifecycle journal",
+        ));
+    }
     let rebase_upstream = match &journal {
         Some(state) => state.rebase_upstream.clone(),
         None => plan_restack_upstream(
@@ -1269,7 +1279,7 @@ fn plan_merge(
             &target_worktree,
         )?;
     }
-    let needs_rebase = !cleanup_pending
+    let needs_rebase = integration == merge_machine::IntegrationRecovery::Unvalidated
         && !rebase_active
         && if rebase_upstream.is_some() {
             restack_pending
@@ -1293,7 +1303,7 @@ fn plan_merge(
     // Squashing is off the table once the branch has already been collapsed,
     // and during cleanup the integration is behind us entirely.
     let squash_enabled = !policy.no_squash
-        && !cleanup_pending
+        && integration == merge_machine::IntegrationRecovery::Unvalidated
         && journal
             .as_ref()
             .is_none_or(|state| state.squash.not_started());
@@ -1317,6 +1327,8 @@ fn plan_merge(
         .is_some_and(|state| state.squash.prepared());
     let phase = if cleanup_pending {
         MergePhase::Cleanup
+    } else if validation_pending_integration {
+        MergePhase::Integration
     } else if rebase_active {
         MergePhase::Rebase
     } else if squash.applicable() || resuming_squash {
@@ -1324,10 +1336,11 @@ fn plan_merge(
     } else {
         MergePhase::Planned
     };
-    let pre_merge_hooks_trusted = matches!(
-        hook_approval::evaluate(&repository, HookPhase::PreMerge, &config.pre_merge)?,
-        hook_approval::Evaluation::NoCommands | hook_approval::Evaluation::Trusted { .. }
-    );
+    let pre_merge_hooks_trusted = integration == merge_machine::IntegrationRecovery::Unvalidated
+        && matches!(
+            hook_approval::evaluate(&repository, HookPhase::PreMerge, &config.pre_merge)?,
+            hook_approval::Evaluation::NoCommands | hook_approval::Evaluation::Trusted { .. }
+        );
     // An in-place merge removes nothing, so its pre-remove hooks never run.
     let pre_remove_hooks_trusted = if in_place {
         true
@@ -1366,6 +1379,9 @@ fn plan_merge(
     };
     let removes = policy.removes_topic(in_place);
     let mut effects = planned_merge_effects(&context, &config, needs_rebase, removes);
+    if validation_pending_integration {
+        effects.mark(MergeAction::PreMergeHooks, false, true);
+    }
     if input.dry_run {
         let children: Vec<_> = snapshot
             .direct_children(&context.source_branch)
@@ -1613,7 +1629,8 @@ impl MergeJournal {
         );
         let ancestry_observed = match (source, target) {
             (Some(candidate), Some(original_target))
-                if source_commit == candidate && target_commit == candidate =>
+                if source_commit == candidate
+                    && (target_commit == candidate || target_commit == original_target) =>
             {
                 history
                     .is_ancestor(original_target, candidate)
@@ -1640,11 +1657,13 @@ impl MergeJournal {
             return Ok(false);
         };
         mutation.owns_active_restack(
-            &self.source_branch,
-            original_tip,
-            &checkpoint.target_commit,
-            parent_tip,
-            &checkpoint.id,
+            &git::RestackProof {
+                branch: &self.source_branch,
+                original_tip,
+                target_tip: &checkpoint.target_commit,
+                upstream: parent_tip,
+                operation_id: &checkpoint.id,
+            },
             head,
         )
     }
@@ -3216,7 +3235,7 @@ fn run_validation_step(
     effects: &mut MergeEffects,
     diagnostics: &mut Vec<MergeDiagnostic>,
     observations: &mut journaled_merge::Observations,
-) -> std::result::Result<String, DriverStepFailure> {
+) -> std::result::Result<(), DriverStepFailure> {
     let current = plan.repository.current();
     let current_history = HistoryObservation::new(&current.path);
     let target_history = HistoryObservation::new(&plan.target_worktree);
@@ -3293,11 +3312,10 @@ fn run_validation_step(
         candidate = refreshed;
     }
     effects.mark(MergeAction::PreMergeHooks, true, true);
-    state.validated_source = Some(candidate.clone());
+    state.validated_source = Some(candidate);
     state.validated_target = Some(plan.context.target_commit.clone());
     write_journal(&plan.repository.common_dir, state)
-        .map_err(|error| DriverStepFailure::new(MergeExecutionFailureKind::Journal, error))?;
-    Ok(candidate)
+        .map_err(|error| DriverStepFailure::new(MergeExecutionFailureKind::Journal, error))
 }
 
 fn acquire_merge_lineage(
@@ -3329,7 +3347,6 @@ fn acquire_merge_lineage(
 fn run_integration_step(
     plan: &MergePlan,
     state: &mut MergeJournal,
-    candidate: &str,
     mutation: LifecycleMutation<'_>,
     effects: &mut MergeEffects,
     diagnostics: &mut Vec<MergeDiagnostic>,
@@ -3338,6 +3355,15 @@ fn run_integration_step(
     // The topic lease is already held. Take the repository lease only now,
     // after approvals and validation hooks, and hand it to reparenting.
     let lease = acquire_merge_lineage(&plan.repository, true)?;
+    let (Some(candidate), Some(validated_target)) = (
+        state.validated_source.as_deref(),
+        state.validated_target.as_deref(),
+    ) else {
+        return Err(DriverStepFailure::new(
+            MergeExecutionFailureKind::StalePlan,
+            "no complete validation checkpoint authorizes integration",
+        ));
+    };
     let current = plan.repository.current();
     let current_history = HistoryObservation::new(&current.path);
     let target_history = HistoryObservation::new(&plan.target_worktree);
@@ -3349,9 +3375,9 @@ fn run_integration_step(
             .is_ok_and(|head| head == candidate)
         || !target_history
             .commit(&plan.context.target_branch)
-            .is_ok_and(|head| head == plan.context.target_commit)
+            .is_ok_and(|head| head == validated_target)
         || !target_history
-            .is_ancestor(&plan.context.target_branch, candidate)
+            .is_ancestor(validated_target, candidate)
             .unwrap_or(false)
     {
         return Err(DriverStepFailure::new(
@@ -3393,9 +3419,9 @@ fn run_integration_step(
             .is_ok_and(|head| head == candidate)
         || !target_history
             .commit(&state.target_branch)
-            .is_ok_and(|head| head == plan.context.target_commit)
+            .is_ok_and(|head| head == validated_target)
         || !target_history
-            .is_ancestor(&state.target_branch, candidate)
+            .is_ancestor(validated_target, candidate)
             .unwrap_or(false)
     {
         return Err(DriverStepFailure::new(
@@ -3418,30 +3444,6 @@ fn run_integration_step(
     write_journal(&plan.repository.common_dir, state)
         .map_err(|error| DriverStepFailure::new(MergeExecutionFailureKind::Journal, error))?;
     Ok(lease)
-}
-
-fn refined_child_tip<'a>(
-    history: HistoryObservation<'_>,
-    commit: &str,
-    recorded: Option<&str>,
-    proposed: Option<&'a str>,
-) -> Result<Option<&'a str>> {
-    let Some(tip) = proposed.filter(|&tip| recorded != Some(tip)) else {
-        return Ok(None);
-    };
-    if !history.is_ancestor(tip, commit)? {
-        return Ok(None);
-    }
-    // Preserve a usable replay cut unless the proposed one advances it.
-    // This also allows replacing a cut no longer in the child's history.
-    if let Some(recorded) = recorded {
-        if !recorded_tip_in_topic(history, recorded, tip)?
-            && recorded_tip_in_topic(history, recorded, commit)?
-        {
-            return Ok(None);
-        }
-    }
-    Ok(Some(tip))
 }
 
 fn run_reparent_step(
@@ -3495,16 +3497,26 @@ fn run_reparent_step(
         &format!("Reparented {count} {label} to {target}"),
         "Failed to reparent child branches",
         || {
-            for (branch, commit, record) in children {
-                let tip = refined_child_tip(
-                    history,
-                    commit,
-                    record.tip.as_deref(),
-                    state.pre_rebase_source_tip.as_deref(),
-                )
-                .with_context(|| {
-                    format!("cannot verify the replay boundary for child {branch:?}")
-                })?;
+            let proposed = state.pre_rebase_source_tip.as_deref();
+            let ancestry = if let Some(proposed) = proposed {
+                history
+                    .child_cut_ancestry(
+                        proposed,
+                        children
+                            .iter()
+                            .map(|(_, commit, record)| git::ChildReplayCut {
+                                head: commit,
+                                recorded: record.tip.as_deref(),
+                            }),
+                    )
+                    .context("cannot verify the replay boundaries for direct children")?
+            } else {
+                vec![None; count]
+            };
+            for ((branch, _, _), ancestry) in children.into_iter().zip(ancestry) {
+                // Preserve a usable replay cut unless the proposed one advances it.
+                let tip = proposed
+                    .filter(|_| ancestry.is_some_and(|cut| cut.in_proposed || !cut.in_child));
                 mutation
                     .record_parent(&lease, branch, target, tip)
                     .with_context(|| {
@@ -3662,7 +3674,6 @@ fn execute_merge(
         }
     };
     let mut machine_result = merge_machine::StepResult::Start;
-    let mut validated_candidate = None;
     let mut lineage_lease = None;
     let mut terminal_outcome = None;
     loop {
@@ -3724,16 +3735,10 @@ fn execute_merge(
                         &mut effects,
                         &mut diagnostics,
                         observations,
-                    )
-                    .map(|candidate| {
-                        validated_candidate = Some(candidate);
-                    }),
+                    ),
                     merge_machine::Step::Integration => run_integration_step(
                         plan,
                         &mut state,
-                        validated_candidate
-                            .as_deref()
-                            .expect("validation always supplies the integration candidate"),
                         target_mutation,
                         &mut effects,
                         &mut diagnostics,

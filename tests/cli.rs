@@ -2108,6 +2108,80 @@ fn reparent_preserves_a_newer_child_cut_when_the_parent_was_rewound() {
 }
 
 #[test]
+fn reparent_ancestry_processes_do_not_grow_with_the_number_of_children() {
+    let mut ancestry_processes = Vec::new();
+    for count in [4, 24] {
+        let repo = Repository::new();
+        // Git can trigger pack-refs independently of Pando as the fixture grows.
+        git(&repo.main, ["config", "maintenance.auto", "false"]);
+        let old = git_output(&repo.main, ["rev-parse", "HEAD"]);
+        commit_feature_change(&repo);
+        let proposed = git_output(&repo.linked, ["rev-parse", "HEAD"]);
+        commit_merge_file(&repo.linked, "later.txt", "later\n", "later child cut");
+        let newer = git_output(&repo.linked, ["rev-parse", "HEAD"]);
+        git(&repo.linked, ["reset", "--hard", &proposed]);
+        let missing = "1234567890123456789012345678901234567890";
+        let mut expected = Vec::new();
+        for i in 0..count {
+            let branch = format!("child-{i:02}");
+            let (head, cut, refined) = match i % 4 {
+                0 => (&proposed[..], &old[..], &proposed[..]),
+                1 => (&newer[..], &newer[..], &newer[..]),
+                2 => (&proposed[..], missing, &proposed[..]),
+                _ => (&old[..], &old[..], &old[..]),
+            };
+            git(&repo.main, ["branch", &branch, head]);
+            set_branch_parent(&repo, &branch, "feature", cut);
+            expected.push((branch, refined));
+        }
+        let trace = repo.temp.path().join("ancestry-trace");
+        let landed = bounded_json_request(
+            &repo,
+            &repo.linked,
+            "merge",
+            &serde_json::json!({"no_squash":true,"no_remove":true}),
+            &[("GIT_TRACE", &trace)],
+        );
+        let value = assert_json_pure(&landed);
+        assert!(landed.status.success(), "{value}");
+        let reparent = merge_effect(&value, "reparent_children");
+        assert_eq!(reparent["completed"], true);
+        assert_eq!(
+            reparent["details"]["children"].as_array().unwrap().len(),
+            count
+        );
+        for (branch, cut) in expected {
+            assert_branch_parent(&repo, &branch, "main", cut);
+        }
+        let trace = fs::read_to_string(trace).unwrap();
+        ancestry_processes.push((
+            trace
+                .matches("built-in: git merge-base --is-ancestor")
+                .count(),
+            trace
+                .matches("built-in: git rev-list --parents --topo-order --stdin")
+                .count(),
+            trace
+                .lines()
+                .filter_map(|line| {
+                    line.split_once("built-in: git ")
+                        .map(|(_, command)| command)
+                })
+                .filter(|command| !command.starts_with("config --local --replace-all"))
+                .count(),
+        ));
+    }
+    eprintln!(
+        "Git subprocesses (merge-base probes, batched walks, all excluding config writes): {ancestry_processes:?}"
+    );
+    assert_eq!(
+        ancestry_processes[0], ancestry_processes[1],
+        "{ancestry_processes:?}"
+    );
+    assert_eq!(ancestry_processes[1].1, 1, "{ancestry_processes:?}");
+}
+
+#[test]
 fn reparent_in_place_only_changes_children_still_recorded_after_integration() {
     let repo = Repository::new();
     let base = git_output(&repo.main, ["rev-parse", "HEAD"]);
@@ -2600,6 +2674,111 @@ fn lineage_contention_after_landing_preserves_exact_cleanup_retry() {
 }
 
 #[test]
+fn merge_retries_a_validated_candidate_after_lineage_contention_without_repeating_hooks() {
+    for drift in [None, Some("source"), Some("target"), Some("hooks")] {
+        let repo = Repository::new();
+        let calls = repo.temp.path().join("validation-calls");
+        let original_target = git_output(&repo.main, ["rev-parse", "HEAD"]);
+        commit_feature_change(&repo);
+        let candidate = git_output(&repo.linked, ["rev-parse", "HEAD"]);
+        write_ignored_local_config(
+            &repo,
+            &format!(
+                "hooks:\n  pre-merge:\n    - command: printf x >> {}\n",
+                shell_quote(&calls)
+            ),
+        );
+
+        let state_dir = repo.main.join(".git/pando-state");
+        fs::create_dir(&state_dir).unwrap();
+        let lock = fs::File::create(state_dir.join("lineage.lock")).unwrap();
+        fs2::FileExt::try_lock_exclusive(&lock).unwrap();
+        let mut first = Command::cargo_bin("pando").unwrap();
+        first
+            .args(["merge", "--into", "main", "--no-squash", "--no-remove"])
+            .current_dir(&repo.linked)
+            .env("HOME", repo.temp.path())
+            .env("XDG_CONFIG_HOME", repo.temp.path());
+        let busy = run_pty_command(first, b"y\r");
+        assert!(!busy.status.success(), "{}", busy.stderr);
+        assert!(
+            busy.stderr
+                .contains("another Pando operation is updating branch lineage"),
+            "{}",
+            busy.stderr
+        );
+        assert_eq!(fs::read(&calls).unwrap(), b"x");
+        assert_eq!(
+            git_output(&repo.main, ["rev-parse", "HEAD"]),
+            original_target
+        );
+        let journal = merge_journal_path(&repo);
+        let saved = fs::read(&journal).unwrap();
+        let checkpoint: serde_json::Value = serde_json::from_slice(&saved).unwrap();
+        assert_eq!(checkpoint["validated_source"], candidate);
+        assert_eq!(checkpoint["validated_target"], original_target);
+        assert_eq!(checkpoint["cleanup_pending"], false);
+        let input = serde_json::json!({"into": "main", "no_squash": true, "no_remove": true});
+        if drift.is_none() {
+            let still_busy = restack_request(&repo, &input);
+            let value = assert_json_pure(&still_busy);
+            assert_eq!(still_busy.status.code(), Some(1), "{value}");
+            assert_eq!(value["error"]["code"], "merge.busy", "{value}");
+            assert_eq!(merge_effect(&value, "pre_merge_hooks")["attempted"], false);
+            assert_eq!(
+                merge_effect(&value, "fast_forward_merge")["attempted"],
+                false
+            );
+            assert_eq!(
+                value["next_steps"][0]["invocation"]["stdin"]["input"]["into"],
+                "main"
+            );
+            assert_eq!(fs::read(&journal).unwrap(), saved);
+            assert_eq!(fs::read(&calls).unwrap(), b"x");
+        }
+        drop(lock);
+
+        match drift {
+            Some("source") => git(
+                &repo.linked,
+                ["commit", "--allow-empty", "-m", "source drift"],
+            ),
+            Some("target") => git(
+                &repo.main,
+                ["commit", "--allow-empty", "-m", "target drift"],
+            ),
+            Some("hooks") => {
+                write_ignored_local_config(&repo, "hooks:\n  pre-merge:\n    - command: exit 23\n");
+            }
+            _ => {}
+        }
+        let target_before_retry = git_output(&repo.main, ["rev-parse", "HEAD"]);
+        let result = restack_request(&repo, &input);
+        let value = assert_json_pure(&result);
+        if matches!(drift, Some("source" | "target")) {
+            assert_eq!(result.status.code(), Some(1), "{value}");
+            assert_eq!(value["error"]["code"], "merge.stale_plan", "{value}");
+            assert_eq!(fs::read(journal).unwrap(), saved);
+            assert_eq!(
+                git_output(&repo.main, ["rev-parse", "HEAD"]),
+                target_before_retry
+            );
+        } else {
+            assert!(result.status.success(), "{value}");
+            assert_eq!(merge_effect(&value, "pre_merge_hooks")["attempted"], false);
+            assert_eq!(merge_effect(&value, "pre_merge_hooks")["completed"], true);
+            assert_eq!(
+                merge_effect(&value, "fast_forward_merge")["completed"],
+                true
+            );
+            assert_eq!(git_output(&repo.main, ["rev-parse", "HEAD"]), candidate);
+            assert!(!journal.exists());
+        }
+        assert_eq!(fs::read(&calls).unwrap(), b"x");
+    }
+}
+
+#[test]
 fn reparent_recovers_a_crash_after_fast_forward_with_v3_and_legacy_journals() {
     for version in [1, 2, 3] {
         let repo = Repository::new();
@@ -2847,6 +3026,40 @@ fn restack_replays_only_the_childs_commits_onto_an_amended_parent() {
         fs::read_to_string(repo.main.join("child.txt")).unwrap(),
         "child\n"
     );
+}
+
+#[test]
+fn restack_keeps_flat_pinned_picks_despite_inherited_rebase_settings() {
+    for setting in ["rebase.updateRefs", "rebase.rebaseMerges"] {
+        let (repo, _, target) = restack_fixture(false);
+        let first = git_output(&repo.linked, ["rev-parse", "HEAD"]);
+        git(&repo.linked, ["branch", "unrelated", &first]);
+        git(&repo.linked, ["config", setting, "true"]);
+        commit_merge_file(
+            &repo.linked,
+            "README.md",
+            "child edit\n",
+            "conflicting pick",
+        );
+
+        let input = serde_json::json!({"no_squash": true, "no_remove": true});
+        let failed = restack_request(&repo, &input);
+        assert_eq!(failed.status.code(), Some(1));
+        let failed = assert_json_pure(&failed);
+        assert_eq!(
+            failed["error"]["code"], "merge.rebase_conflict",
+            "{setting}: {failed}"
+        );
+        assert_eq!(git_output(&repo.main, ["rev-parse", "HEAD"]), target);
+
+        fs::write(repo.linked.join("README.md"), "resolved child\n").unwrap();
+        git(&repo.linked, ["add", "README.md"]);
+        let retried = restack_request(&repo, &input);
+        let outcome = assert_json_pure(&retried);
+        assert!(retried.status.success(), "{setting}: {outcome}");
+        assert_eq!(git_output(&repo.main, ["rev-parse", "HEAD~2"]), target);
+        assert_eq!(git_output(&repo.main, ["rev-parse", "unrelated"]), first);
+    }
 }
 
 #[test]
@@ -3590,6 +3803,12 @@ fn restack_into_grandparent_keeps_the_unlanded_parents_commits() {
         "advance grandparent",
     );
     let target = git_output(&repo.main, ["rev-parse", "HEAD"]);
+    let original_child = git_output(&repo.linked, ["rev-parse", "HEAD"]);
+    git(
+        &repo.linked,
+        ["branch", "ordinary-rebase-ref", &original_child],
+    );
+    git(&repo.linked, ["config", "rebase.updateRefs", "true"]);
 
     let merged = restack_request(
         &repo,
@@ -3606,6 +3825,14 @@ fn restack_into_grandparent_keeps_the_unlanded_parents_commits() {
     );
     assert_eq!(git_output(&repo.main, ["rev-parse", "HEAD^^"]), target);
     assert_eq!(git_output(&parent, ["rev-parse", "HEAD"]), tip);
+    assert_ne!(
+        git_output(&repo.main, ["rev-parse", "HEAD"]),
+        original_child
+    );
+    assert_eq!(
+        git_output(&repo.main, ["rev-parse", "ordinary-rebase-ref"]),
+        git_output(&repo.main, ["rev-parse", "HEAD"])
+    );
 }
 
 #[test]
@@ -7624,7 +7851,7 @@ fn pr_rejects_unpublished_unknown_and_same_as_head_bases_before_publication() {
         (
             "local-only",
             "pr.base_unpublished",
-            "git push <head-remote> <base-branch>",
+            "git push -- 'origin' 'local-only'",
         ),
         ("other-only", "pr.base_unpublished", "origin"),
         ("unknown", "pr.invalid_base", "unknown"),
@@ -7675,6 +7902,180 @@ fn pr_rejects_unpublished_unknown_and_same_as_head_bases_before_publication() {
         "{commands}"
     );
     assert_eq!(git_output(&bare, ["for-each-ref", "refs/heads"]), "");
+}
+
+#[test]
+fn pr_requires_the_requested_base_on_its_upstream_remote_before_publishing_head() {
+    let repo = Repository::new();
+    let bare = configure_test_forge_remote(&repo);
+    git(&repo.main, ["push", "origin", "main"]);
+    git(
+        &repo.main,
+        ["branch", "--track", "stack/base", "origin/main"],
+    );
+    git(
+        &repo.linked,
+        ["branch", "--set-upstream-to=main", "feature"],
+    );
+    let (fake_bin, capture, created) = fake_tea_without_created_url(&repo);
+    let path = format!("{}:{}", fake_bin.display(), std::env::var("PATH").unwrap());
+    let trace = repo.temp.path().join("git-trace");
+    let request = serde_json::json!({
+        "schema_version": 1, "request_id": "mismatched-upstream",
+        "input": {"base": "stack/base", "title": "Stacked", "description": "Stacked PR"}
+    });
+    let run = || {
+        json_command_with_env(
+            &repo.linked,
+            &["pr", "create", "--input-output", "json"],
+            Some(&request),
+            &[
+                ("HOME", repo.temp.path()),
+                ("XDG_CONFIG_HOME", repo.temp.path()),
+                ("PATH", Path::new(&path)),
+                ("TEA_CAPTURE", &capture),
+                ("TEA_CREATED", &created),
+                ("TEA_BASE", Path::new("stack/base")),
+                ("GIT_TRACE", &trace),
+                ("GIT_ALLOW_PROTOCOL", Path::new("file")),
+            ],
+        )
+    };
+    let check_unpublished = || {
+        let rejected = run();
+        let value = assert_json_pure(&rejected);
+        assert_eq!(rejected.status.code(), Some(1), "{value}");
+        assert_eq!(value["request_id"], "mismatched-upstream");
+        assert_eq!(value["error"]["code"], "pr.base_unpublished", "{value}");
+        assert!(
+            value["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("git push -- 'origin' 'stack/base'")
+        );
+        assert_eq!(value["effects"], serde_json::json!([]));
+        assert!(!capture.exists());
+    };
+    check_unpublished();
+
+    // Even a same-shaped tracking name can explicitly map to the wrong branch.
+    git(
+        &repo.main,
+        [
+            "config",
+            "remote.origin.fetch",
+            "+refs/heads/main:refs/remotes/origin/stack/base",
+        ],
+    );
+    git(
+        &repo.main,
+        ["update-ref", "refs/remotes/origin/stack/base", "main"],
+    );
+    check_unpublished();
+    git(
+        &repo.main,
+        [
+            "config",
+            "remote.origin.fetch",
+            "+refs/heads/*:refs/remotes/origin/*",
+        ],
+    );
+    git(
+        &repo.main,
+        ["update-ref", "-d", "refs/remotes/origin/stack/base"],
+    );
+    let commands = fs::read_to_string(&trace).unwrap();
+    assert!(
+        !commands.contains("built-in: git push") && !commands.contains("built-in: git fetch"),
+        "{commands}"
+    );
+    assert_eq!(
+        git_output(&bare, ["for-each-ref", "--format=%(refname)", "refs/heads"]),
+        "refs/heads/main"
+    );
+
+    // The mismatched upstream still selects origin, but never substitutes main for stack/base.
+    git(&repo.main, ["push", "origin", "stack/base"]);
+    let published = run();
+    let value = assert_json_pure(&published);
+    assert!(published.status.success(), "{value}");
+    assert_eq!(value["result"]["base_branch"], "stack/base");
+    assert_eq!(
+        git_output(&repo.linked, ["rev-parse", "--abbrev-ref", "@{upstream}"]),
+        "main"
+    );
+    assert!(
+        fs::read_to_string(capture)
+            .unwrap()
+            .contains("--base stack/base --head feature")
+    );
+}
+
+#[test]
+fn pr_uses_the_full_upstream_remote_name_for_both_base_and_head() {
+    let repo = Repository::new();
+    let bare = configure_test_forge_remote(&repo);
+    git(&repo.main, ["remote", "rename", "origin", "team/fork"]);
+    git(
+        &repo.main,
+        [
+            "remote",
+            "add",
+            "origin",
+            "ssh://git@forge.example/other/project.git",
+        ],
+    );
+    git(&repo.main, ["branch", "stack/base"]);
+    git(&repo.main, ["push", "-u", "team/fork", "stack/base"]);
+    git(
+        &repo.linked,
+        ["branch", "--set-upstream-to=team/fork/main", "feature"],
+    );
+    commit_feature_change(&repo);
+    let (fake_bin, capture, created) = fake_tea_without_created_url(&repo);
+    let path = format!("{}:{}", fake_bin.display(), std::env::var("PATH").unwrap());
+    let request = serde_json::json!({
+        "schema_version": 1, "request_id": "slash-remote",
+        "input": {"base": "stack/base", "title": "Stacked", "description": "Stacked PR"}
+    });
+    let output = json_command_with_env(
+        &repo.linked,
+        &["pr", "create", "--input-output", "json"],
+        Some(&request),
+        &[
+            ("HOME", repo.temp.path()),
+            ("XDG_CONFIG_HOME", repo.temp.path()),
+            ("PATH", Path::new(&path)),
+            ("TEA_CAPTURE", &capture),
+            ("TEA_CREATED", &created),
+            ("TEA_BASE", Path::new("stack/base")),
+            ("GIT_ALLOW_PROTOCOL", Path::new("file")),
+        ],
+    );
+    let value = assert_json_pure(&output);
+    assert!(output.status.success(), "{value}");
+    assert_eq!(value["request_id"], "slash-remote");
+    assert_eq!(value["result"]["base_branch"], "stack/base");
+    assert_eq!(value["result"]["base_repository"], "alice/project");
+    assert_eq!(value["result"]["remote"], "team/fork");
+    assert!(
+        !value["effects"][0]["details"]["set_upstream"]
+            .as_bool()
+            .unwrap()
+    );
+    assert!(
+        fs::read_to_string(capture)
+            .unwrap()
+            .contains("--base stack/base --head feature")
+    );
+    assert_eq!(
+        git_output(&bare, ["rev-parse", "refs/heads/feature"]),
+        git_output(&repo.linked, ["rev-parse", "HEAD"])
+    );
+    assert_eq!(
+        git_output(&repo.linked, ["rev-parse", "--abbrev-ref", "@{upstream}"]),
+        "team/fork/main"
+    );
 }
 
 #[test]
@@ -12825,6 +13226,109 @@ fn post_create_approval_gates_an_explicit_fresh_base_fetch() {
 }
 
 #[test]
+fn explicit_start_fetch_times_only_git_after_approval_and_keeps_json_quiet() {
+    let repo = Repository::new();
+    let origin = add_local_origin(&repo);
+    let stale = git_output(&repo.main, ["rev-parse", "origin/main"]);
+    let advanced = advance_origin(&repo, &origin);
+    let root = repo.temp.path().join("topics");
+    let xdg = config_home_with_root(&root);
+    fs::write(
+        repo.main.join(".pando.yaml"),
+        "hooks:\n  post-create:\n    - command: printf setup-ran\\\\n\n",
+    )
+    .unwrap();
+    let denied = create_command(
+        &repo,
+        &xdg,
+        &[
+            "create",
+            "topic/denied",
+            "--from",
+            "origin/main",
+            "--fetch",
+            "--output",
+            "json",
+        ],
+    );
+    assert_eq!(denied.status.code(), Some(1));
+    assert_eq!(
+        assert_json_pure(&denied)["error"]["code"],
+        "trust.approval_required"
+    );
+    assert_eq!(git_output(&repo.main, ["rev-parse", "origin/main"]), stale);
+    assert!(!root.exists());
+
+    let run_human = |branch, start, input| {
+        let mut human = Command::cargo_bin("pando").unwrap();
+        human
+            .args(["create", branch, "--from", start, "--fetch"])
+            .current_dir(&repo.main)
+            .env("HOME", repo.temp.path())
+            .env("XDG_CONFIG_HOME", xdg.path());
+        run_pty_command(human, input)
+    };
+    let output = run_human("topic/human", "origin/main", b"y\r");
+    assert!(output.status.success(), "{}", output.stderr);
+    let stderr = console::strip_ansi_codes(&output.stderr);
+    let approval = stderr
+        .find("Trust and run these commands for this repository?")
+        .unwrap();
+    let timed = stderr.find("Fetched origin/main").expect(&stderr);
+    let transcript = stderr.find("-> origin/main").expect(&stderr);
+    assert!(approval < timed && timed < transcript, "{stderr}");
+    assert_eq!(stderr.matches("Fetched origin/main").count(), 1, "{stderr}");
+    assert_eq!(
+        output.stdout,
+        format!(
+            "{}\n",
+            root.canonicalize().unwrap().join("topic/human").display()
+        )
+    );
+    assert_eq!(
+        git_output(&repo.main, ["rev-parse", "topic/human"]),
+        advanced
+    );
+
+    let publisher = repo.temp.path().join("publisher");
+    git(
+        &publisher,
+        ["commit", "--allow-empty", "-m", "publish again"],
+    );
+    git(&publisher, ["push", "origin", "main"]);
+    let next = git_output(&publisher, ["rev-parse", "HEAD"]);
+    let machine = create_command(
+        &repo,
+        &xdg,
+        &[
+            "create",
+            "topic/machine",
+            "--from",
+            "refs/remotes/origin/main",
+            "--fetch",
+            "--output",
+            "json",
+        ],
+    );
+    let value = assert_json_pure(&machine);
+    assert!(machine.status.success(), "{value}");
+    assert_eq!(value["result"]["start_point"], next);
+    assert_eq!(value["effects"][0]["action"], "fetch_base_ref");
+    assert_eq!(value["effects"][0]["completed"], true);
+
+    let failed = run_human("topic/failed", "origin/absent", b"");
+    assert_eq!(failed.status.code(), Some(1), "{}", failed.stderr);
+    assert_eq!(failed.stdout, "");
+    let stderr = console::strip_ansi_codes(&failed.stderr);
+    assert!(stderr.contains("Failed to fetch origin/absent"), "{stderr}");
+    assert!(
+        stderr.contains("couldn't find remote ref refs/heads/absent"),
+        "{stderr}"
+    );
+    assert!(!root.join("topic/failed").exists());
+}
+
+#[test]
 fn json_create_and_switch_capture_post_create_streams_in_order() {
     let repo = Repository::new();
     let root = repo.temp.path().join("topics");
@@ -15301,7 +15805,7 @@ fn create_only_records_a_parent_for_an_explicit_local_branch() {
 }
 
 #[test]
-fn create_from_orphaned_tracking_ref_does_not_record_a_parent() {
+fn orphaned_tracking_starts_are_unavailable_without_falling_back_to_local_parent() {
     let repo = Repository::new();
     let remote_tip = git_output(&repo.main, ["rev-parse", "HEAD"]);
     let local_tip = advance_local_head(&repo);
@@ -15316,33 +15820,53 @@ fn create_from_orphaned_tracking_ref_does_not_record_a_parent() {
     git(&repo.main, ["branch", "unconfigured/collision", &local_tip]);
     let root = repo.temp.path().join("created");
     let xdg = config_home_with_root(&root);
-    let args = [
-        "create",
-        "child",
-        "--from",
-        "unconfigured/collision",
-        "--output",
-        "json",
-    ];
-
-    let output = create_command(&repo, &xdg, &[&args[..], &["--fetch"]].concat());
-    assert!(!output.status.success(), "{output:?}");
-    let error = &assert_json_pure(&output)["error"];
-    assert_eq!(error["code"], "create.fetch_not_applicable");
-    assert!(error["message"].as_str().unwrap().contains("unconfigured"));
+    let refs_before = git_output(&repo.main, ["show-ref"]);
+    for command in ["create", "switch"] {
+        for start in [
+            "unconfigured/collision",
+            "refs/remotes/unconfigured/collision",
+        ] {
+            for flags in [&[][..], &["--fetch"], &["--fetch", "--dry-run"]] {
+                let args = [command, "child", "--from", start, "--output", "json"];
+                let output = create_command(&repo, &xdg, &[&args[..], flags].concat());
+                let value = assert_json_pure(&output);
+                assert_eq!(output.status.code(), Some(1), "{value}");
+                assert_eq!(
+                    value["error"]["code"],
+                    format!("{command}.base_unavailable"),
+                    "{value}"
+                );
+                assert!(
+                    value["error"]["message"]
+                        .as_str()
+                        .unwrap()
+                        .contains("configure the matching remote")
+                );
+                assert_eq!(value["effects"], serde_json::json!([]));
+            }
+        }
+    }
     assert!(!root.exists());
-
-    let output = create_command(&repo, &xdg, &args);
-    assert!(output.status.success(), "{output:?}");
-    let body = assert_json_pure(&output);
-    assert_eq!(body["result"]["start_point"], remote_tip);
-    assert_eq!(body["result"]["base_ref"], "unconfigured/collision");
-    assert!(body["result"].get("parent").is_none());
-    assert_eq!(
-        git_output(&root.join("child"), ["rev-parse", "HEAD"]),
-        remote_tip
-    );
+    assert_eq!(git_output(&repo.main, ["show-ref"]), refs_before);
     assert_no_branch_parent(&repo.main, "child");
+
+    let output = create_command(
+        &repo,
+        &xdg,
+        &[
+            "create",
+            "child",
+            "--from",
+            "refs/heads/unconfigured/collision",
+            "--output",
+            "json",
+        ],
+    );
+    assert!(output.status.success(), "{output:?}");
+    let value = assert_json_pure(&output);
+    assert_eq!(value["result"]["start_point"], local_tip);
+    assert_eq!(value["result"]["parent"], "unconfigured/collision");
+    assert_branch_parent(&repo, "child", "unconfigured/collision", &local_tip);
 }
 
 #[test]

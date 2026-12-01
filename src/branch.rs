@@ -8,8 +8,8 @@ use crate::{
     BaseMode, Worktree,
     config::GenerationSource,
     git::{
-        self, BaseRef, BranchParent, HistoryObservation, NewBranchBase, PushPlan, Repository,
-        StartOrigin,
+        self, BaseRef, BranchParent, BranchUpstream, HistoryObservation, NewBranchBase, PushPlan,
+        RemoteUpstream, Repository, StartOrigin,
     },
     protocol, worktree_for_branch,
 };
@@ -41,7 +41,7 @@ pub(crate) struct Snapshot<'repository> {
     origin_head: Option<String>,
     remotes: Vec<String>,
     remote_urls: HashMap<String, String>,
-    upstreams: HashMap<String, String>,
+    upstreams: HashMap<String, BranchUpstream>,
     parents: HashMap<String, BranchParent>,
 }
 
@@ -112,12 +112,12 @@ impl<'repository> Snapshot<'repository> {
     }
 
     /// Returns the fetched identity of a branch on the selected remote.
-    pub(crate) fn remote_branch_commit(&self, remote: &str, branch: &str) -> Option<&str> {
+    fn remote_branch_commit(&self, remote: &str, branch: &str) -> Option<&str> {
         self.remote_commit(&format!("{remote}/{branch}"))
     }
 
     /// Checks whether any configured remote tracks this branch.
-    pub(crate) fn has_remote_branch(&self, branch: &str) -> bool {
+    fn has_remote_branch(&self, branch: &str) -> bool {
         self.remotes
             .iter()
             .any(|remote| self.remote_branch_commit(remote, branch).is_some())
@@ -256,24 +256,78 @@ impl<'repository> Snapshot<'repository> {
         })
     }
 
-    /// Resolves the remote repository used by a branch upstream.
-    pub(crate) fn upstream_remote(&self, branch: &str) -> Result<Option<String>> {
-        self.upstreams
-            .get(branch)
-            .map(|upstream| {
-                upstream
-                    .split_once('/')
-                    .filter(|(remote, branch)| !remote.is_empty() && !branch.is_empty())
-                    .map(|(remote, _)| remote.to_owned())
-                    .with_context(|| {
-                        format!("configured upstream is not a remote branch: {upstream}")
-                    })
-            })
-            .transpose()
+    /// Selects and validates the PR base before the command asks for a head remote.
+    pub(crate) fn pull_request_base(
+        &self,
+        requested: Option<&str>,
+        head: &str,
+        configured: Option<&str>,
+        config_source: Option<GenerationSource>,
+    ) -> Result<TargetSelection, PullRequestBaseError> {
+        let base = self
+            .select_target(requested, head, configured, config_source)
+            .map_err(PullRequestBaseError::Target)?;
+        if base.branch == head {
+            return Err(PullRequestBaseError::SameAsHead);
+        }
+        if self.local_commit(&base.branch).is_none() && !self.has_remote_branch(&base.branch) {
+            return Err(PullRequestBaseError::Unknown(base.branch));
+        }
+        Ok(base)
     }
 
-    /// Returns the URL pinned for a configured remote in this snapshot.
-    pub(crate) fn remote_url(&self, remote: &str) -> Result<&str> {
+    /// The upstream can select a repository, but only the requested branch
+    /// on that repository can satisfy the publication preflight.
+    pub(crate) fn pull_request_repositories(
+        &self,
+        base: &TargetSelection,
+        head_push: &PushPlan,
+    ) -> Result<PullRequestRepositories<'_>, PullRequestBaseError> {
+        let branch = &base.branch;
+        let upstream = self.remote_upstream(branch);
+        let remote = upstream.map_or(&head_push.remote, |upstream| &upstream.name);
+        let base_url = self
+            .remote_url(remote)
+            .map_err(PullRequestBaseError::RemoteUnavailable)?;
+        let head_url = self
+            .remote_url(&head_push.remote)
+            .map_err(PullRequestBaseError::RemoteUnavailable)?;
+        let tracking_name = format!("{remote}/{branch}");
+        let published = upstream
+            .filter(|upstream| upstream.remote_ref.strip_prefix("refs/heads/") == Some(branch))
+            .and_then(|upstream| {
+                self.remote_commit(upstream.tracking_ref.strip_prefix("refs/remotes/")?)
+            })
+            .or_else(|| {
+                // A custom fetch mapping may give a different branch the
+                // conventional tracking name. Don't count it in that case.
+                if upstream.is_some_and(|upstream| {
+                    upstream.tracking_ref.strip_prefix("refs/remotes/") == Some(&tracking_name)
+                }) {
+                    return None;
+                }
+                self.remote_commit(&tracking_name)
+            });
+        let published = published.ok_or_else(|| PullRequestBaseError::Unpublished {
+            branch: branch.clone(),
+            remote: remote.clone(),
+        })?;
+        Ok(PullRequestRepositories {
+            base_remote: remote.to_owned(),
+            base_url,
+            head_url,
+            base_commit: self.local_commit(branch).unwrap_or(published),
+        })
+    }
+
+    fn remote_upstream(&self, branch: &str) -> Option<&RemoteUpstream> {
+        match self.upstreams.get(branch)? {
+            BranchUpstream::Remote(upstream) => Some(upstream),
+            BranchUpstream::Local => None,
+        }
+    }
+
+    fn remote_url(&self, remote: &str) -> Result<&str> {
         self.remote_urls
             .get(remote)
             .map(String::as_str)
@@ -296,31 +350,27 @@ impl<'repository> Snapshot<'repository> {
                 set_upstream: true,
             }));
         }
-        if let Some(upstream) = self.upstreams.get(branch) {
-            let (remote, _) = upstream
-                .split_once('/')
-                .filter(|(remote, branch)| !remote.is_empty() && !branch.is_empty())
-                .with_context(|| {
-                    format!("configured upstream is not a remote branch: {upstream}")
-                })?;
+        if let Some(upstream) = self.remote_upstream(branch) {
             return Ok(PushResolution::Planned(PushPlan {
-                remote: remote.to_owned(),
+                remote: upstream.name.clone(),
                 branch: branch.to_owned(),
                 set_upstream: false,
             }));
         }
+        // A local upstream selects no remote, but need not be rewritten.
+        let set_upstream = !self.upstreams.contains_key(branch);
         if self.remotes.iter().any(|remote| remote == "origin") {
             return Ok(PushResolution::Planned(PushPlan {
                 remote: "origin".into(),
                 branch: branch.into(),
-                set_upstream: true,
+                set_upstream,
             }));
         }
         if let [remote] = self.remotes.as_slice() {
             return Ok(PushResolution::Planned(PushPlan {
                 remote: remote.clone(),
                 branch: branch.into(),
-                set_upstream: true,
+                set_upstream,
             }));
         }
         if self.remotes.is_empty() {
@@ -338,7 +388,7 @@ impl<'repository> Snapshot<'repository> {
         fetch: FetchIntent,
     ) -> Result<BaseResolution> {
         let origin = match from {
-            Some(spec) => self.classify_start(spec),
+            Some(spec) => self.classify_start(spec)?,
             None if mode == BaseMode::Head => StartOrigin::InvokingHead,
             None => StartOrigin::RemoteTracking(self.fresh_base_ref(configured_target)?),
         };
@@ -416,35 +466,41 @@ impl<'repository> Snapshot<'repository> {
         }
     }
 
-    fn classify_start(&self, spec: &str) -> StartOrigin {
+    fn classify_start(&self, spec: &str) -> Result<StartOrigin> {
         if let Some(branch) = spec.strip_prefix("refs/heads/") {
-            if self.local_commit(branch).is_some() {
-                return StartOrigin::LocalBranch(branch.to_owned());
-            }
-            return StartOrigin::Revision(spec.to_owned());
-        }
-        // An actual tracking ref wins over a local name, even if that ref
-        // has outlived its remote configuration.
-        if let Some((remote, branch)) = self
-            .remote_commit(spec)
-            .and_then(|_| configured_remote(&self.remotes, spec).or_else(|| spec.split_once('/')))
-        {
-            return StartOrigin::RemoteTracking(BaseRef {
-                remote: remote.into(),
-                branch: branch.into(),
+            return Ok(if self.local_commit(branch).is_some() {
+                StartOrigin::LocalBranch(branch.to_owned())
+            } else {
+                StartOrigin::Revision(spec.to_owned())
             });
         }
-        if spec != "HEAD" && self.local_commit(spec).is_some() {
-            return StartOrigin::LocalBranch(spec.to_owned());
+        let qualified_tracking_ref = spec.strip_prefix("refs/remotes/");
+        let tracking_ref = qualified_tracking_ref.unwrap_or(spec);
+        // A tracking ref wins a short-name collision, even if it cannot be
+        // used. Never turn an orphaned tracking start into a local parent.
+        if self.remote_commit(tracking_ref).is_some() {
+            let (remote, branch) = self.configured_start_remote(spec).with_context(|| {
+                format!("tracking start {spec:?} is unavailable; configure the matching remote or select a local branch explicitly with refs/heads/<branch>")
+            })?;
+            return Ok(StartOrigin::RemoteTracking(BaseRef {
+                remote: remote.into(),
+                branch: branch.into(),
+            }));
         }
-        StartOrigin::Revision(spec.to_owned())
+        if qualified_tracking_ref.is_none() && spec != "HEAD" && self.local_commit(spec).is_some() {
+            return Ok(StartOrigin::LocalBranch(spec.to_owned()));
+        }
+        Ok(StartOrigin::Revision(spec.to_owned()))
     }
 
     fn configured_start_remote<'a>(&'a self, spec: &'a str) -> Option<(&'a str, &'a str)> {
         if spec.starts_with("refs/heads/") {
             return None;
         }
-        configured_remote(&self.remotes, spec)
+        configured_remote(
+            &self.remotes,
+            spec.strip_prefix("refs/remotes/").unwrap_or(spec),
+        )
     }
 
     fn fresh_base_ref(&self, configured_target: Option<&str>) -> Result<BaseRef> {
@@ -496,6 +552,22 @@ impl ParentUnavailable {
             protocol::shell_quote(&tip_key),
         )
     }
+}
+
+#[derive(Debug)]
+pub(crate) enum PullRequestBaseError {
+    Target(TargetError),
+    SameAsHead,
+    Unknown(String),
+    Unpublished { branch: String, remote: String },
+    RemoteUnavailable(anyhow::Error),
+}
+
+pub(crate) struct PullRequestRepositories<'a> {
+    pub(crate) base_remote: String,
+    pub(crate) base_url: &'a str,
+    pub(crate) head_url: &'a str,
+    pub(crate) base_commit: &'a str,
 }
 
 /// Selected target name and its source, shared by merge and pull requests.

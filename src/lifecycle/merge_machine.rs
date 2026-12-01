@@ -12,7 +12,7 @@ pub(super) enum SquashResumeState {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum IntegrationRecovery {
     Unvalidated,
-    Pending,
+    ValidatedPendingFastForward,
     Completed,
     StaleSource,
     MissingValidation,
@@ -27,7 +27,7 @@ impl IntegrationRecovery {
                 "the journaled source changed after validation; restore it or reconcile the lifecycle journal",
             ),
             Self::MissingValidation => Some(
-                "cleanup is marked pending without a journaled validation pair; reconcile the lifecycle journal before retrying",
+                "the lifecycle journal lacks a complete validation pair; reconcile it before retrying",
             ),
             Self::StaleValidationAncestry => {
                 Some("the journaled validation ancestry is no longer observable")
@@ -35,7 +35,7 @@ impl IntegrationRecovery {
             Self::StaleTarget => {
                 Some("the target changed after journaled validation; reconcile it before retrying")
             }
-            Self::Unvalidated | Self::Pending | Self::Completed => None,
+            Self::Unvalidated | Self::ValidatedPendingFastForward | Self::Completed => None,
         }
     }
 }
@@ -50,7 +50,7 @@ pub(super) fn integration_recovery(
 ) -> IntegrationRecovery {
     let (Some(validated_source), Some(validated_target)) = (validated_source, validated_target)
     else {
-        return if cleanup_pending {
+        return if cleanup_pending || validated_source.is_some() || validated_target.is_some() {
             IntegrationRecovery::MissingValidation
         } else {
             IntegrationRecovery::Unvalidated
@@ -69,7 +69,11 @@ pub(super) fn integration_recovery(
     if cleanup_pending || target_commit != validated_target {
         return IntegrationRecovery::StaleTarget;
     }
-    IntegrationRecovery::Pending
+    if validation_ancestry_observed {
+        IntegrationRecovery::ValidatedPendingFastForward
+    } else {
+        IntegrationRecovery::StaleValidationAncestry
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -180,8 +184,12 @@ pub(super) fn transition(snapshot: Snapshot, result: StepResult) -> Instruction 
 }
 
 fn initial_instruction(snapshot: Snapshot) -> Instruction {
-    if snapshot.integration == IntegrationRecovery::Completed {
-        return Instruction::Run(Step::RecordObservedIntegration);
+    match snapshot.integration {
+        IntegrationRecovery::Completed => return Instruction::Run(Step::RecordObservedIntegration),
+        IntegrationRecovery::ValidatedPendingFastForward => {
+            return Instruction::Run(Step::Integration);
+        }
+        _ => {}
     }
     if let Some(message) = snapshot.integration.stale_reason() {
         return stale_recovery(message);
@@ -376,7 +384,7 @@ mod tests {
                 false,
                 true,
             ),
-            IntegrationRecovery::Pending
+            IntegrationRecovery::ValidatedPendingFastForward
         );
         assert_eq!(
             integration_recovery(
@@ -412,7 +420,7 @@ mod tests {
             ),
             (
                 IntegrationRecovery::MissingValidation,
-                "cleanup is marked pending without a journaled validation pair; reconcile the lifecycle journal before retrying",
+                "the lifecycle journal lacks a complete validation pair; reconcile it before retrying",
             ),
             (
                 IntegrationRecovery::StaleValidationAncestry,

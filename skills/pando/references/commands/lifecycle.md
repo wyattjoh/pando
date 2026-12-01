@@ -224,8 +224,10 @@ upstream, original topic commit, and exact target commit even if the parent
 record changes. After a conflict, stage the resolution and repeat the same
 `pando merge` command so Pando can continue the pinned replay.
 
-Pando uses Git's merge backend for restacks, regardless of `rebase.backend`;
-ordinary rebases still honor that setting. On a conflict retry, it checks the
+Pando uses Git's merge backend for restacks and disables `rebase.rebaseMerges`
+and `rebase.updateRefs`: it replays a flat pick sequence without rewriting
+other branches. Ordinary rebases still honor Git configuration. On a conflict
+retry, Pando checks the
 reflog, the completed picks, the stopped commit, and the remaining picks
 against the pinned replay. Stage the resolution without editing the replay
 commands or running `git rebase --skip` or `git rebase --continue` yourself.
@@ -277,10 +279,14 @@ record writes. Contention before fast-forward returns `merge.busy`; if the
 merge already landed, it returns `merge.cleanup_failed` without removing the
 topic or its journal. Wait for the other operation and use `merge.retry`.
 Pando approvals and configured hooks run outside the repository lease; native
-Git commands do not honor it. A retry must repeat `--into` exactly, including whether it was omitted; a mismatch returns `merge.policy_conflict`. A later invocation resumes the pinned target/policy with source `journal`, even if the parent record changes, including
-continuing through rebase conflicts, recognizing an already-completed
-fast-forward, or retrying cleanup without rerunning validated hooks. Source or
-target drift returns `merge.stale_plan` rather than replanning.
+Git commands do not honor it. A retry must repeat `--into` exactly, including
+whether it was omitted; a mismatch returns `merge.policy_conflict`. A later
+invocation resumes the pinned target and policy with source `journal`, even
+if the parent record changes. If validation already succeeded, the retry
+reuses the exact source and target checkpoint without rerunning the hooks.
+It continues with the fast-forward, or with cleanup if integration already
+completed. Source or target drift returns `merge.stale_plan` rather than
+replanning.
 
 Human mode prints the generated squash message on the rail before the collapse
 runs, using the same bold-subject styling `pando commit` gives its generated

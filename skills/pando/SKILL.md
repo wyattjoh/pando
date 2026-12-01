@@ -154,8 +154,10 @@ printf '%s\n' '{"schema_version":1,"input":{"branch":"feature/login","descriptio
 ```
 Without `--from`, new branches start at the invoking `HEAD` or the
 remote-tracking ref selected by `worktrees.base: fresh`. An existing tracking
-ref wins a short-name collision; use `--from refs/heads/<branch>` to select
-the local branch and record it as the parent. See [`switch` and
+ref wins a short-name collision. Explicit tracking starts require a configured
+remote, even for `refs/remotes/<remote>/<branch>`. Use
+`--from refs/heads/<branch>` to select the local branch and record it as the
+parent. See [`switch` and
 `create`](references/commands/switch.md) for explicit start points and fetch
 rules.
 The picker shows local HEAD committer timestamps and uses the same anchored
@@ -261,9 +263,10 @@ Set `input.base` (`--base <branch>` in human mode) to override the recorded
 parent or configured target. A dry run reports `base_branch`, `base_source`,
 and `parent_branch` if recorded. `pr.parent_unavailable` requires an
 explicit base or a repaired or unset record.
-The base repository comes from the base branch's upstream, or from the head
-remote if it already tracks that base branch. Pando never pushes or fetches the
-base. See the [PR reference](references/commands/pr.md) for typed errors and
+The base repository comes from the base branch's upstream remote, or from the
+head remote if there is no remote upstream. Before pushing the head, Pando
+requires a fetched tracking ref for the exact base on that remote. Pando never
+pushes or fetches the base. See the [PR reference](references/commands/pr.md) for typed errors and
 head remote selection, including `input.remote` for publishing to a fork.
 
 `pr.provider` defaults to `auto`: github.com uses `gh`, while another host uses
@@ -313,7 +316,8 @@ step. Pick a target outside the topic's descendants. On a pinned retry,
 reconcile the lineage and repeat the original flags instead. Pando serializes
 lineage changes within one repository: `merge.busy` can block integration,
 while `merge.cleanup_failed` can block reparenting after landing. Wait for the
-other operation and follow `merge.retry` with the pinned input. If the parent
+other operation and follow `merge.retry` with the pinned input. The retry
+reuses completed validation only for the exact journaled source and target. If the parent
 was squash-merged on the forge, Pando cannot detect it; use `--into <target>`
 to choose the landing branch explicitly.
 

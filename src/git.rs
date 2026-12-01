@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::{BTreeSet, HashMap, HashSet},
     ffi::{OsStr, OsString},
     fs::{self, OpenOptions},
     io::{self, IsTerminal, Read, Write},
@@ -435,6 +435,15 @@ pub(crate) enum LifecycleOutput {
     Displayed,
 }
 
+/// The journal identities required to prove an active, pinned restack.
+pub(crate) struct RestackProof<'a> {
+    pub(crate) branch: &'a str,
+    pub(crate) original_tip: &'a str,
+    pub(crate) target_tip: &'a str,
+    pub(crate) upstream: &'a str,
+    pub(crate) operation_id: &'a str,
+}
+
 /// Concrete mutation interface for Git operations that change branch history
 /// or the index during commit and merge lifecycles.
 #[derive(Clone, Copy, Debug)]
@@ -486,8 +495,13 @@ impl<'cwd> LifecycleMutation<'cwd> {
         output: LifecycleOutput,
     ) -> Result<String> {
         let mut args = vec!["--onto", target, parent_tip];
-        // Only the merge backend leaves an inspectable todo and done list.
-        args.extend(["--merge", "--no-fork-point"]);
+        // The pinned proof expects flat picks, and only the topic may move.
+        args.extend([
+            "--merge",
+            "--no-fork-point",
+            "--no-update-refs",
+            "--no-rebase-merges",
+        ]);
         if autostash {
             args.push("--autostash");
         }
@@ -521,12 +535,8 @@ impl<'cwd> LifecycleMutation<'cwd> {
     /// editable instructions still match the journaled replay boundary.
     pub(crate) fn owns_active_restack(
         self,
-        branch: &str,
-        original_tip: &str,
-        target_tip: &str,
-        parent_tip: &str,
-        id: &str,
-        head: &str,
+        proof: &RestackProof<'_>,
+        observed_head: &str,
     ) -> Result<bool> {
         let Some(state) = self.rebase_state()? else {
             return Ok(false);
@@ -534,16 +544,17 @@ impl<'cwd> LifecycleMutation<'cwd> {
         if !state.ends_with("rebase-merge") || state.with_file_name("rebase-apply").exists() {
             return Ok(false);
         }
-        let source_ref = format!("refs/heads/{branch}");
+        let source_ref = format!("refs/heads/{}", proof.branch);
         let matches = |file, expected| {
             fs::read_to_string(state.join(file)).is_ok_and(|value| value.trim() == expected)
         };
-        let action = restack_action(id);
-        Ok(matches("orig-head", original_tip)
-            && matches("onto", target_tip)
+        let action = restack_action(proof.operation_id);
+        Ok(matches("orig-head", proof.original_tip)
+            && matches("onto", proof.target_tip)
             && matches("head-name", &source_ref)
-            && branch_commit_observed(self.cwd, &source_ref).is_ok_and(|tip| tip == original_tip)
-            && latest_reflog_matches(self.cwd, "HEAD", head, |message| {
+            && branch_commit_observed(self.cwd, &source_ref)
+                .is_ok_and(|tip| tip == proof.original_tip)
+            && latest_reflog_matches(self.cwd, "HEAD", observed_head, |message| {
                 message.strip_prefix(&action).is_some_and(|suffix| {
                     suffix.split_once(": ").is_some_and(|(step, _)| {
                         matches!(
@@ -553,14 +564,7 @@ impl<'cwd> LifecycleMutation<'cwd> {
                     })
                 })
             })
-            && restack_sequence_matches(
-                self.cwd,
-                &state,
-                parent_tip,
-                original_tip,
-                target_tip,
-                head,
-            ))
+            && restack_sequence_matches(self.cwd, &state, proof, observed_head))
     }
 
     /// An unchanged commit alone cannot distinguish an unstarted restack from
@@ -774,6 +778,43 @@ impl<'cwd> HistoryObservation<'cwd> {
 
     pub(crate) fn is_ancestor(self, ancestor: &str, descendant: &str) -> Result<bool> {
         ancestry_observed(self.cwd, ancestor, descendant)
+    }
+
+    /// Observes replay-cut ancestry for pinned child tips in one Git walk.
+    /// `None` means the proposed cut is already recorded or isn't in the child.
+    pub(crate) fn child_cut_ancestry<'a>(
+        self,
+        proposed: &str,
+        children: impl Iterator<Item = ChildReplayCut<'a>>,
+    ) -> Result<Vec<Option<RecordedCutAncestry>>> {
+        let children: Vec<_> = children.collect();
+        let mut tips: BTreeSet<_> = children
+            .iter()
+            .filter(|child| child.recorded != Some(proposed))
+            .map(|child| child.head)
+            .collect();
+        if tips.is_empty() {
+            return Ok(vec![None; children.len()]);
+        }
+        tips.insert(proposed);
+        let revisions: String = tips.into_iter().flat_map(|tip| [tip, "\n"]).collect();
+        let output = GitProcess::new(
+            self.cwd,
+            ["rev-list", "--parents", "--topo-order", "--stdin"],
+        )
+        .piped(
+            revisions.into_bytes(),
+            &PipedContexts {
+                start: "failed to start child ancestry observation",
+                open_input: "failed to open child ancestry input",
+                write_input: "failed to send pinned tips for child ancestry",
+                writer_panicked: "child ancestry input writer panicked",
+                await_output: "failed to read child ancestry",
+            },
+        )?;
+        ensure_success(&output, "observing pinned child ancestry")?;
+        let graph = std::str::from_utf8(&output.stdout).context("invalid child commit graph")?;
+        Ok(observe_child_cuts(graph, proposed, &children))
     }
 
     pub(crate) fn status(self) -> Result<StatusSnapshot> {
@@ -1203,7 +1244,21 @@ pub(crate) struct BranchRecord {
     pub(crate) branch: String,
     pub(crate) head: String,
     pub(crate) last_commit_at: Option<DateTime<FixedOffset>>,
-    upstream: Option<String>,
+    upstream: Option<BranchUpstream>,
+}
+
+/// Git's upstream mapping without guessing where a remote name ends.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum BranchUpstream {
+    Local,
+    Remote(RemoteUpstream),
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct RemoteUpstream {
+    pub(crate) name: String,
+    pub(crate) remote_ref: String,
+    pub(crate) tracking_ref: String,
 }
 
 /// A repository's worktrees together with its local branches.
@@ -1272,7 +1327,7 @@ fn discover_branch_refs(cwd: &Path) -> Result<(Vec<BranchRecord>, Vec<String>)> 
         cwd,
         [
             "for-each-ref",
-            "--format=%(objectname)%00%(refname:lstrip=2)%00%(upstream:short)%00",
+            "--format=%(objectname)%00%(refname:lstrip=2)%00%(upstream:remotename)%00%(upstream:remoteref)%00%(upstream)%00",
             "refs/heads",
         ],
     )
@@ -1323,7 +1378,7 @@ fn parse_completion_branch_names(bytes: &[u8]) -> CompletionBranchNames {
     CompletionBranchNames { local, remote }
 }
 
-/// Parses NUL-delimited `<objectname>\0<refname:lstrip=2>\0<upstream:short>\0` records.
+/// Parses NUL-delimited local branch identities and upstream mappings.
 fn parse_branch_refs(bytes: &[u8]) -> (Vec<BranchRecord>, Vec<String>) {
     let mut records = Vec::new();
     let mut excluded = Vec::new();
@@ -1333,18 +1388,27 @@ fn parse_branch_refs(bytes: &[u8]) -> (Vec<BranchRecord>, Vec<String>) {
         if head_field.is_empty() {
             break;
         }
-        let (Some(raw_branch), Some(raw_upstream)) = (fields.next(), fields.next()) else {
+        let (Some(branch_field), Some(remote_name), Some(remote_ref), Some(tracking_ref)) =
+            (fields.next(), fields.next(), fields.next(), fields.next())
+        else {
             break;
         };
-        let branch_field = raw_branch.strip_prefix(b"\n").unwrap_or(raw_branch);
         let head = String::from_utf8_lossy(head_field).into_owned();
+        let upstream = match remote_name {
+            b"." => Some(BranchUpstream::Local),
+            b"" => None,
+            _ => Some(BranchUpstream::Remote(RemoteUpstream {
+                name: String::from_utf8_lossy(remote_name).into_owned(),
+                remote_ref: String::from_utf8_lossy(remote_ref).into_owned(),
+                tracking_ref: String::from_utf8_lossy(tracking_ref).into_owned(),
+            })),
+        };
         match std::str::from_utf8(branch_field) {
             Ok(branch) => records.push(BranchRecord {
                 branch: branch.to_owned(),
                 head,
                 last_commit_at: None,
-                upstream: (!raw_upstream.is_empty())
-                    .then(|| String::from_utf8_lossy(raw_upstream).into_owned()),
+                upstream,
             }),
             Err(_) => excluded.push(String::from_utf8_lossy(branch_field).into_owned()),
         }
@@ -1594,7 +1658,7 @@ pub(crate) struct BranchRefObservation {
     pub(crate) remote_commits: HashMap<String, String>,
     pub(crate) remotes: Vec<String>,
     pub(crate) remote_urls: HashMap<String, String>,
-    pub(crate) upstreams: HashMap<String, String>,
+    pub(crate) upstreams: HashMap<String, BranchUpstream>,
     pub(crate) origin_head: Option<String>,
     pub(crate) parents: HashMap<String, BranchParent>,
 }
@@ -1901,10 +1965,8 @@ fn restack_action(id: &str) -> String {
 fn restack_sequence_matches(
     cwd: &Path,
     state: &Path,
-    parent_tip: &str,
-    original_tip: &str,
-    target_tip: &str,
-    head: &str,
+    proof: &RestackProof<'_>,
+    observed_head: &str,
 ) -> bool {
     let (Some(done), Some(todo)) = (
         read_restack_picks(&state.join("done")),
@@ -1919,7 +1981,7 @@ fn restack_sequence_matches(
             "--reverse",
             "--topo-order",
             "--no-merges",
-            &format!("{parent_tip}..{original_tip}"),
+            &format!("{}..{}", proof.upstream, proof.original_tip),
             "--",
         ],
     ) else {
@@ -1939,7 +2001,7 @@ fn restack_sequence_matches(
     let (completed, stopped) = expected.split_at(done.len() - 1);
     fs::read_to_string(state.join("stopped-sha")).is_ok_and(|sha| sha.trim() == stopped[0])
         && branch_commit_observed(cwd, "REBASE_HEAD").is_ok_and(|sha| sha == stopped[0])
-        && restack_progress_matches(cwd, state, completed, target_tip, head)
+        && restack_progress_matches(cwd, state, completed, proof.target_tip, observed_head)
 }
 
 fn read_restack_picks(path: &Path) -> Option<Vec<String>> {
@@ -2093,6 +2155,82 @@ fn reflog_excerpt(cwd: &Path, reference: &str, limit: &str, format: &str) -> Opt
         ],
     )
     .ok()
+}
+
+pub(crate) struct ChildReplayCut<'a> {
+    pub(crate) head: &'a str,
+    pub(crate) recorded: Option<&'a str>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct RecordedCutAncestry {
+    pub(crate) in_proposed: bool,
+    pub(crate) in_child: bool,
+}
+
+fn observe_child_cuts(
+    graph: &str,
+    proposed: &str,
+    children: &[ChildReplayCut<'_>],
+) -> Vec<Option<RecordedCutAncestry>> {
+    fn parse(line: &str) -> (&str, &str) {
+        line.split_once(' ').unwrap_or((line, ""))
+    }
+    // Git's topological order puts every child before all of its parents.
+    let mut proposed_ancestors = HashSet::from([proposed]);
+    let mut parents = HashMap::new();
+    for (oid, links) in graph.lines().map(parse) {
+        parents.insert(oid, links);
+        if proposed_ancestors.contains(oid) {
+            proposed_ancestors.extend(links.split_whitespace());
+        }
+    }
+    let mut proposed_descendants = HashSet::from([proposed]);
+    for (oid, links) in graph.lines().rev().map(parse) {
+        if links
+            .split_whitespace()
+            .any(|parent| proposed_descendants.contains(parent))
+        {
+            proposed_descendants.insert(oid);
+        }
+    }
+    let mut divergent = HashMap::new();
+    children
+        .iter()
+        .map(|child| {
+            if child.recorded == Some(proposed) || !proposed_descendants.contains(child.head) {
+                return None;
+            }
+            let in_proposed = child
+                .recorded
+                .is_some_and(|cut| proposed_ancestors.contains(cut));
+            let in_child = in_proposed
+                || child.recorded.is_some_and(|cut| {
+                    // Missing/pruned objects lie outside the observed history. Search
+                    // only the part of this child's history outside the proposed cut.
+                    parents.contains_key(cut)
+                        && *divergent.entry((child.head, cut)).or_insert_with(|| {
+                            let mut pending = vec![child.head];
+                            let mut visited = HashSet::new();
+                            while let Some(oid) = pending.pop() {
+                                if oid == cut {
+                                    return true;
+                                }
+                                if !proposed_ancestors.contains(oid) && visited.insert(oid) {
+                                    if let Some(links) = parents.get(oid) {
+                                        pending.extend(links.split_whitespace());
+                                    }
+                                }
+                            }
+                            false
+                        })
+                });
+            Some(RecordedCutAncestry {
+                in_proposed,
+                in_child,
+            })
+        })
+        .collect()
 }
 
 fn ancestry_observed(cwd: &Path, ancestor: &str, descendant: &str) -> Result<bool> {
@@ -3034,18 +3172,24 @@ mod tests {
 
     #[test]
     fn parses_nul_delimited_branch_refs() {
-        let input = b"aaaa\0feature/a\0origin/feature/a\0\nbbbb\0main\0\0\n";
+        let input = b"aaaa\0feature/a\0fork/team\0refs/heads/feature/a\0refs/remotes/fork/team/feature/a\0\nbbbb\0main\0.\0refs/heads/trunk\0refs/heads/trunk\0\ncccc\0trunk\0\0\0\0\n";
 
         let (records, excluded) = parse_branch_refs(input);
 
         assert_eq!(excluded, Vec::<String>::new());
-        assert_eq!(records.len(), 2);
+        assert_eq!(records.len(), 3);
         assert_eq!(records[0].branch, "feature/a");
         assert_eq!(records[0].head, "aaaa");
-        assert_eq!(records[0].upstream.as_deref(), Some("origin/feature/a"));
-        assert_eq!(records[1].branch, "main");
-        assert_eq!(records[1].head, "bbbb");
-        assert_eq!(records[1].upstream, None);
+        assert_eq!(
+            records[0].upstream,
+            Some(super::BranchUpstream::Remote(super::RemoteUpstream {
+                name: "fork/team".into(),
+                remote_ref: "refs/heads/feature/a".into(),
+                tracking_ref: "refs/remotes/fork/team/feature/a".into(),
+            }))
+        );
+        assert_eq!(records[1].upstream, Some(super::BranchUpstream::Local));
+        assert_eq!(records[2].upstream, None);
     }
 
     #[test]
@@ -3062,7 +3206,7 @@ mod tests {
     fn excludes_non_utf8_branch_names_without_dropping_them_silently() {
         let mut input = b"aaaa\0".to_vec();
         input.extend_from_slice(&[0xFF, 0xFE]);
-        input.extend_from_slice(b"\0\0\n");
+        input.extend_from_slice(b"\0\0\0\0\n");
 
         let (records, excluded) = parse_branch_refs(&input);
 
