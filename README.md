@@ -25,7 +25,15 @@ brew install wyattjoh/stable/pando
 pando install
 ```
 
-To build from source instead, run:
+With Nix flakes enabled, install `pando` and `pd` from a checkout on Apple Silicon macOS or x86-64 Linux:
+
+```sh
+nix profile add .
+```
+
+On older Nix versions, use `nix profile install .`. To try it without adding it to your profile, run `nix run . -- --version`. Keep Git on `PATH` for repository commands. For zsh directory switching and completion, run `pando install` after installation; Nix does not edit your shell configuration.
+
+To build from source with Cargo instead, run:
 
 ```sh
 just install

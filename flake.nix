@@ -35,6 +35,9 @@
               mkdir -p "$HOME"
             '';
             cargoLock.lockFile = ./Cargo.lock;
+            postInstall = ''
+              ln -s pando "$out/bin/pd"
+            '';
 
             meta = {
               description = "Inspect and switch between Git worktrees";

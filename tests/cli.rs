@@ -9450,8 +9450,9 @@ fn installed_integration_registers_compdef_under_real_zsh() {
         dump = shell_quote(&xdg.path().join("zcompdump")),
         integration = shell_quote(&integration),
     );
+    // Machine startup files may initialize completion before the fixture does.
     let output = Command::new("zsh")
-        .args(["-i", "-c", &script])
+        .args(["-f", "-i", "-c", &script])
         .env("PATH", path)
         .env("HOME", home.path())
         .env("ZDOTDIR", zdot.path())
@@ -9510,7 +9511,7 @@ fn pando_register_completion_does_not_register_when_binary_is_missing_from_path(
         integration = shell_quote(&integration),
     );
     let output = Command::new(&zsh)
-        .args(["-i", "-c", &script])
+        .args(["-f", "-i", "-c", &script])
         .env("PATH", path)
         .env("HOME", home.path())
         .env("ZDOTDIR", zdot.path())

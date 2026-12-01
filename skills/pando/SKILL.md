@@ -31,7 +31,7 @@ the four operations above must go through `pando`, not `git`.
 
 ## Local setup
 
-- Binaries: `pando` and its `pd` symlink on `PATH` when installed with Homebrew or `just install` (current contract: **v0.2.0**).
+- Binaries: install `pando` and its `pd` symlink with Homebrew, `just install`, or `nix profile add .` from a checkout. The Nix package supports Apple Silicon macOS and x86-64 Linux and requires Git on `PATH`.
 - Runtime support: Linux and macOS; macOS is supported but is not currently CI-verified while the repository is private. Source builds require Rust 1.85 or newer, and CI checks 1.85 explicitly.
 - The installed zsh integration wraps both `pando` and `pd` so
   `switch`/`create`/`remove`/`clean`/`merge` can `cd` to the destination the selected binary
