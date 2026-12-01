@@ -113,9 +113,17 @@ impl GitProcess {
         self
     }
 
-    fn restack_reflog_action(mut self, id: &str) -> Self {
-        self.command.env("GIT_REFLOG_ACTION", restack_action(id));
-        self
+    fn restack_rebase(cwd: &Path, args: &[&str], id: &str) -> Self {
+        // Use the same comment syntax as the verifier. In particular, a
+        // configured comment string must not hide a pick from the sequencer.
+        let mut process = Self::new(
+            cwd,
+            ["-c", "core.commentChar=#", "rebase"]
+                .into_iter()
+                .chain(args.iter().copied()),
+        );
+        process.command.env("GIT_REFLOG_ACTION", restack_action(id));
+        process
     }
 
     fn disable_terminal_prompt(mut self) -> Self {
@@ -439,12 +447,13 @@ impl<'cwd> LifecycleMutation<'cwd> {
         autostash: bool,
         output: LifecycleOutput,
     ) -> Result<String> {
-        let mut args = vec!["rebase"];
+        let mut args = vec!["--onto", target, parent_tip];
+        // Only the merge backend leaves an inspectable todo and done list.
+        args.extend(["--merge", "--no-fork-point"]);
         if autostash {
             args.push("--autostash");
         }
-        args.extend(["--onto", target, parent_tip]);
-        let process = GitProcess::new(self.cwd, args).restack_reflog_action(id);
+        let process = GitProcess::restack_rebase(self.cwd, &args, id);
         run_lifecycle_git(self.cwd, process, "restack", output)
     }
 
@@ -453,7 +462,7 @@ impl<'cwd> LifecycleMutation<'cwd> {
     }
 
     pub(crate) fn continue_restack(self, id: &str, output: LifecycleOutput) -> Result<String> {
-        let process = GitProcess::new(self.cwd, ["rebase", "--continue"]).restack_reflog_action(id);
+        let process = GitProcess::restack_rebase(self.cwd, &["--continue"], id);
         run_lifecycle_git(self.cwd, process, "continue restack", output)
     }
 
@@ -470,19 +479,23 @@ impl<'cwd> LifecycleMutation<'cwd> {
             .find(|state| state.exists()))
     }
 
-    /// `orig-head` and `onto` alone do not identify the replay boundary. Only
-    /// Pando's pinned command (or one of its continuations) tags the HEAD log.
+    /// The tagged HEAD log proves Pando started the replay, not that Git's
+    /// editable instructions still match the journaled replay boundary.
     pub(crate) fn owns_active_restack(
         self,
         branch: &str,
         original_tip: &str,
         target_tip: &str,
+        parent_tip: &str,
         id: &str,
         head: &str,
     ) -> Result<bool> {
         let Some(state) = self.rebase_state()? else {
             return Ok(false);
         };
+        if !state.ends_with("rebase-merge") || state.with_file_name("rebase-apply").exists() {
+            return Ok(false);
+        }
         let source_ref = format!("refs/heads/{branch}");
         let matches = |file, expected| {
             fs::read_to_string(state.join(file)).is_ok_and(|value| value.trim() == expected)
@@ -501,7 +514,15 @@ impl<'cwd> LifecycleMutation<'cwd> {
                         )
                     })
                 })
-            }))
+            })
+            && restack_sequence_matches(
+                self.cwd,
+                &state,
+                parent_tip,
+                original_tip,
+                target_tip,
+                head,
+            ))
     }
 
     /// An unchanged commit alone cannot distinguish an unstarted restack from
@@ -1837,6 +1858,171 @@ fn combined_output(output: &Output) -> String {
 
 fn restack_action(id: &str) -> String {
     format!("pando restack {id}")
+}
+
+fn restack_sequence_matches(
+    cwd: &Path,
+    state: &Path,
+    parent_tip: &str,
+    original_tip: &str,
+    target_tip: &str,
+    head: &str,
+) -> bool {
+    let (Some(done), Some(todo)) = (
+        read_restack_picks(&state.join("done")),
+        read_restack_picks(&state.join("git-rebase-todo")),
+    ) else {
+        return false;
+    };
+    let Ok(expected) = git_stdout(
+        cwd,
+        [
+            "rev-list",
+            "--reverse",
+            "--topo-order",
+            "--no-merges",
+            &format!("{parent_tip}..{original_tip}"),
+            "--",
+        ],
+    ) else {
+        return false;
+    };
+    // The pinned upstream is an ancestor of the original topic, so Git's
+    // ordinary flat replay is exactly this ordered range of non-merge commits.
+    let expected: Vec<_> = expected.lines().collect();
+    if done.is_empty()
+        || done.len() + todo.len() != expected.len()
+        || !restack_picks_match(cwd, done.iter().chain(&todo), &expected)
+    {
+        return false;
+    }
+    // Git moves the conflicted pick into `done` before attempting it. Neither
+    // the remaining todo nor `done` alone identifies that exact boundary.
+    let (completed, stopped) = expected.split_at(done.len() - 1);
+    fs::read_to_string(state.join("stopped-sha")).is_ok_and(|sha| sha.trim() == stopped[0])
+        && branch_commit_observed(cwd, "REBASE_HEAD").is_ok_and(|sha| sha == stopped[0])
+        && restack_progress_matches(cwd, state, completed, target_tip, head)
+}
+
+fn read_restack_picks(path: &Path) -> Option<Vec<String>> {
+    let bytes = fs::read(path).ok()?;
+    if bytes.contains(&0) {
+        return None;
+    }
+    // Subjects can be non-UTF-8 and are not part of an instruction's identity.
+    String::from_utf8_lossy(&bytes)
+        .lines()
+        .map(|line| line.trim_start_matches([' ', '\t']))
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .map(|line| {
+            let mut words = line.split([' ', '\t']).filter(|word| !word.is_empty());
+            if !matches!(words.next(), Some("pick" | "p")) {
+                return None;
+            }
+            let oid = words.next()?;
+            (oid.len() >= 4 && oid.bytes().all(|byte| byte.is_ascii_hexdigit()))
+                .then(|| oid.to_ascii_lowercase())
+        })
+        .collect()
+}
+
+fn restack_picks_match<'a>(
+    cwd: &Path,
+    picks: impl Iterator<Item = &'a String>,
+    expected: &[&str],
+) -> bool {
+    let (mut abbreviated, mut full) = (String::new(), Vec::new());
+    for (pick, oid) in picks.zip(expected.iter().copied()) {
+        if pick == oid {
+            continue;
+        }
+        if !oid.starts_with(pick) {
+            return false;
+        }
+        abbreviated.push_str(pick);
+        abbreviated.push('\n');
+        full.push(oid);
+    }
+    if full.is_empty() {
+        return true;
+    }
+    // A short prefix that fits the expected commit might also resolve to
+    // another object. Ask Git to resolve all abbreviations in one batch.
+    GitProcess::new(
+        cwd,
+        [
+            "-c",
+            "core.warnAmbiguousRefs=true",
+            "cat-file",
+            "--batch-check=%(objectname)",
+        ],
+    )
+    .piped(
+        abbreviated.into_bytes(),
+        &PipedContexts {
+            start: "failed to start git cat-file for restack picks",
+            open_input: "failed to open git cat-file input",
+            write_input: "failed to write git cat-file input",
+            writer_panicked: "git cat-file input writer panicked",
+            await_output: "failed to read git cat-file output",
+        },
+    )
+    .is_ok_and(|output| {
+        output.status.success()
+            && output.stderr.is_empty()
+            && String::from_utf8_lossy(&output.stdout).lines().eq(full)
+    })
+}
+
+fn restack_progress_matches(
+    cwd: &Path,
+    state: &Path,
+    completed: &[&str],
+    target_tip: &str,
+    head: &str,
+) -> bool {
+    let rewritten = match fs::read_to_string(state.join("rewritten-list")) {
+        Ok(rewritten) => rewritten,
+        Err(error) if error.kind() == io::ErrorKind::NotFound && completed.is_empty() => {
+            String::new()
+        }
+        Err(_) => return false,
+    };
+    if completed.is_empty() {
+        return head == target_tip && rewritten.is_empty();
+    }
+    let Ok(history) = git_stdout(
+        cwd,
+        [
+            "rev-list",
+            "--reverse",
+            "--first-parent",
+            "--parents",
+            &format!("{target_tip}..{head}"),
+            "--",
+        ],
+    ) else {
+        return false;
+    };
+    let mut rewrites = rewritten.lines();
+    let mut commits = history.lines();
+    let mut previous = target_tip;
+    // An already processed pick must have produced the next commit on HEAD's
+    // chain. A skip (including an indistinguishable empty drop) is not proof.
+    for &original in completed {
+        let Some(((old, new), (commit, parent))) = rewrites
+            .next()
+            .and_then(|line| line.split_once(' '))
+            .zip(commits.next().and_then(|line| line.split_once(' ')))
+        else {
+            return false;
+        };
+        if old != original || new != commit || parent != previous {
+            return false;
+        }
+        previous = commit;
+    }
+    previous == head && rewrites.next().is_none() && commits.next().is_none()
 }
 
 fn latest_reflog_matches(

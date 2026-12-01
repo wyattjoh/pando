@@ -2040,6 +2040,201 @@ fn restack_conflict_retries_the_pinned_upstream_after_parent_record_changes() {
     assert!(repo.linked.exists());
 }
 
+fn edit_restack_todo(repo: &Repository, script: &str) {
+    let editor = repo.temp.path().join("sequence-editor");
+    fs::write(&editor, format!("#!/bin/sh\n{script}\n")).unwrap();
+    fs::set_permissions(&editor, fs::Permissions::from_mode(0o755)).unwrap();
+    let edited = Command::new("git")
+        .args(["rebase", "--edit-todo"])
+        .current_dir(&repo.linked)
+        .env("GIT_SEQUENCE_EDITOR", shell_quote(&editor))
+        .output()
+        .unwrap();
+    assert!(edited.status.success(), "{edited:?}");
+}
+
+fn restack_git_path(repo: &Repository, name: &str) -> PathBuf {
+    repo.linked
+        .join(git_output(&repo.linked, ["rev-parse", "--git-path", name]))
+}
+
+#[test]
+fn restack_conflict_retry_refuses_an_old_parent_added_to_the_todo() {
+    let (repo, upstream, _) = restack_fixture(true);
+    commit_merge_file(&repo.linked, "child.txt", "child\n", "second child");
+    let input = serde_json::json!({"no_remove": true, "no_squash": true});
+    let failed = restack_request(&repo, &input);
+    assert_eq!(failed.status.code(), Some(1));
+    assert_eq!(
+        assert_json_pure(&failed)["error"]["code"],
+        "merge.rebase_conflict"
+    );
+    // With this resolution, replaying the old parent after the child applies
+    // cleanly. A second conflict would mask the wrong history landing.
+    fs::write(repo.linked.join("README.md"), "initial\n").unwrap();
+    git(&repo.linked, ["add", "README.md"]);
+    edit_restack_todo(
+        &repo,
+        &format!("printf '\\npick %s old parent\\n' '{upstream}' >> \"$1\""),
+    );
+
+    let refs = git_output(&repo.main, ["show-ref"]);
+    let worktrees = git_output(&repo.main, ["worktree", "list", "--porcelain"]);
+    let staged = git_output(&repo.linked, ["diff", "--cached", "--binary"]);
+    let reflog = git_output(&repo.linked, ["reflog", "-1", "HEAD"]);
+    let todo = restack_git_path(&repo, "rebase-merge/git-rebase-todo");
+    let pending = fs::read(&todo).unwrap();
+
+    assert_stale_restack_retry(&repo, &input);
+
+    assert_eq!(git_output(&repo.main, ["show-ref"]), refs);
+    assert_eq!(
+        git_output(&repo.main, ["worktree", "list", "--porcelain"]),
+        worktrees
+    );
+    assert_eq!(
+        git_output(&repo.linked, ["diff", "--cached", "--binary"]),
+        staged
+    );
+    assert_eq!(git_output(&repo.linked, ["reflog", "-1", "HEAD"]), reflog);
+    assert_eq!(fs::read(todo).unwrap(), pending);
+}
+
+#[test]
+fn restack_conflict_retry_refuses_other_changes_to_the_pending_picks() {
+    for script in [
+        // Reorder the picks, omit a pick, or change an operation without
+        // changing the operands. None is part of resolving the conflict.
+        r#"awk '$1 == "pick" { a[++n] = $0 } END { for (; n; n--) print a[n] }' "$1" > "$1.new""#,
+        r#"awk '$1 == "pick" && ++n > 1' "$1" > "$1.new""#,
+        r#"awk '$1 == "pick" { sub(/^pick/, "reword"); print }' "$1" > "$1.new""#,
+    ] {
+        let (repo, _, _) = restack_fixture(true);
+        git(&repo.main, ["config", "rebase.abbreviateCommands", "false"]);
+        git(
+            &repo.main,
+            ["config", "rebase.missingCommitsCheck", "ignore"],
+        );
+        commit_merge_file(&repo.linked, "second.txt", "second\n", "second child");
+        commit_merge_file(&repo.linked, "third.txt", "third\n", "third child");
+        let input = serde_json::json!({"no_remove": true, "no_squash": true});
+        let failed = restack_request(&repo, &input);
+        assert_eq!(failed.status.code(), Some(1));
+        assert_eq!(
+            assert_json_pure(&failed)["error"]["code"],
+            "merge.rebase_conflict"
+        );
+        fs::write(repo.linked.join("README.md"), "resolved child\n").unwrap();
+        git(&repo.linked, ["add", "README.md"]);
+        edit_restack_todo(&repo, &format!("{script} && mv \"$1.new\" \"$1\""));
+
+        assert_stale_restack_retry(&repo, &input);
+    }
+}
+
+#[test]
+fn restack_retry_continues_at_a_later_conflict_with_abbreviated_picks() {
+    let (repo, _, target) = restack_fixture(true);
+    git(&repo.main, ["config", "rebase.abbreviateCommands", "true"]);
+    commit_merge_file(&repo.linked, "README.md", "second child\n", "second child");
+    commit_merge_file(&repo.linked, "third.txt", "third\n", "third child");
+    let third = git_output(&repo.linked, ["rev-parse", "--short", "HEAD"]);
+    let input = serde_json::json!({"no_remove": true, "no_squash": true});
+    for resolution in ["resolved first\n", "resolved second\n"] {
+        let failed = restack_request(&repo, &input);
+        assert_eq!(failed.status.code(), Some(1));
+        assert_eq!(
+            assert_json_pure(&failed)["error"]["code"],
+            "merge.rebase_conflict"
+        );
+        fs::write(repo.linked.join("README.md"), resolution).unwrap();
+        git(&repo.linked, ["add", "README.md"]);
+    }
+    // Exercise the on-disk spelling too: --edit-todo on recent Git expands
+    // abbreviated object IDs before writing the file back.
+    fs::write(
+        restack_git_path(&repo, "rebase-merge/git-rebase-todo"),
+        format!("# unchanged replay\np {third} different display text\n"),
+    )
+    .unwrap();
+    let retried = restack_request(&repo, &input);
+    assert!(retried.status.success(), "{retried:?}");
+    assert_eq!(
+        merge_effect(&assert_json_pure(&retried), "rebase")["completed"],
+        true
+    );
+    assert_eq!(
+        git_output(
+            &repo.main,
+            ["log", "--format=%s", &format!("{target}..HEAD")]
+        ),
+        "third child\nsecond child\nchild changes"
+    );
+    assert_eq!(
+        fs::read_to_string(repo.main.join("README.md")).unwrap(),
+        "resolved second\n"
+    );
+}
+
+#[test]
+fn restack_conflict_retry_refuses_a_pick_skipped_before_a_later_conflict() {
+    let (repo, _, _) = restack_fixture(true);
+    commit_merge_file(&repo.linked, "README.md", "second child\n", "second child");
+    let input = serde_json::json!({"no_remove": true, "no_squash": true});
+    let failed = restack_request(&repo, &input);
+    assert_eq!(failed.status.code(), Some(1));
+    assert_eq!(
+        assert_json_pure(&failed)["error"]["code"],
+        "merge.rebase_conflict"
+    );
+
+    // Native skip can advance the stop without moving HEAD or changing its
+    // tagged reflog; the skipped pick continues to appear in Git's done list.
+    let reflog = git_output(&repo.linked, ["reflog", "-1", "HEAD"]);
+    let stopped = git_output(&repo.linked, ["rev-parse", "REBASE_HEAD"]);
+    let skipped = Command::new("git")
+        .args(["rebase", "--skip"])
+        .current_dir(&repo.linked)
+        .env("GIT_EDITOR", "true")
+        .output()
+        .unwrap();
+    assert!(!skipped.status.success(), "{skipped:?}");
+    assert_ne!(
+        git_output(&repo.linked, ["rev-parse", "REBASE_HEAD"]),
+        stopped
+    );
+    assert_eq!(git_output(&repo.linked, ["reflog", "-1", "HEAD"]), reflog);
+    fs::write(repo.linked.join("README.md"), "resolved second\n").unwrap();
+    git(&repo.linked, ["add", "README.md"]);
+
+    assert_stale_restack_retry(&repo, &input);
+}
+
+#[test]
+fn restack_conflict_retry_refuses_an_in_flight_legacy_apply_replay() {
+    let (repo, _, _) = restack_fixture(true);
+    // Start a journaled restack with the previous Git invocation, which
+    // honored rebase.backend=apply. Leave its genuine worktree state intact.
+    git(&repo.main, ["config", "rebase.backend", "apply"]);
+    let (_bin, path, real_git) = git_with_injection(
+        "rebase",
+        "--onto",
+        r#"exec "$REAL_GIT" rebase --onto "$5" "$6""#,
+    );
+    let input = serde_json::json!({"no_remove": true});
+    let failed = merge_request_with_git(&repo, &input, &path, &real_git);
+    assert_eq!(failed.status.code(), Some(1));
+    assert_eq!(
+        assert_json_pure(&failed)["error"]["code"],
+        "merge.rebase_conflict"
+    );
+    assert!(restack_git_path(&repo, "rebase-apply").is_dir());
+    fs::write(repo.linked.join("README.md"), "resolved child\n").unwrap();
+    git(&repo.linked, ["add", "README.md"]);
+
+    assert_stale_restack_retry(&repo, &input);
+}
+
 #[test]
 fn restack_conflict_retry_refuses_parent_drift_before_continuing() {
     let (repo, _, _) = restack_fixture(true);
@@ -2280,6 +2475,10 @@ fn restack_retry_recovers_a_completed_continue_without_replaying_or_replacing_ho
         assert_eq!(
             assert_json_pure(&failed)["error"]["code"],
             "merge.rebase_conflict"
+        );
+        assert!(
+            restack_git_path(&repo, "rebase-merge").is_dir(),
+            "{backend}"
         );
         record_feature_parent(&repo, "deleted-parent", &target);
         fs::write(repo.linked.join("README.md"), "resolved child\n").unwrap();
@@ -3547,7 +3746,7 @@ fn git_with_injection(first: &str, second: &str, injected: &str) -> (TempDir, St
     fs::write(
         &wrapper,
         format!(
-            "#!/bin/sh\nif [ \"$1\" = {} ] && [ \"$2\" = {} ]; then {injected}; fi\nexec \"$REAL_GIT\" \"$@\"\n",
+            "#!/bin/sh\nfirst=$1 second=$2\nif [ \"$1\" = '-c' ] && [ \"$2\" = 'core.commentChar=#' ]; then\n  first=$3 second=$4\nfi\nif [ \"$first\" = {} ] && [ \"$second\" = {} ]; then {injected}; fi\nexec \"$REAL_GIT\" \"$@\"\n",
             shell_quote(Path::new(first)),
             shell_quote(Path::new(second)),
         ),

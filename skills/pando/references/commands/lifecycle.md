@@ -224,13 +224,19 @@ upstream, original topic commit, and exact target commit even if the parent
 record changes. After a conflict, stage the resolution and repeat the same
 `pando merge` command so Pando can continue the pinned replay.
 
-Pando uses Git's reflog to identify its replay after an interruption. If the
-target moved or the replay cannot be verified (for example, the reflog is
-missing or you finished with native `git rebase --continue`), retry returns
-`merge.stale_plan` rather than replaying again or landing unverified history.
-An older V3 journal without replay evidence still decodes, but an unvalidated
-restack needs manual reconciliation. V1 and V2 journals keep the ordinary
-rebase.
+Pando uses Git's merge backend for restacks, regardless of `rebase.backend`;
+ordinary rebases still honor that setting. On a conflict retry, it checks the
+reflog, the completed picks, the stopped commit, and the remaining picks
+against the pinned replay. Stage the resolution without editing the replay
+commands or running `git rebase --skip` or `git rebase --continue` yourself.
+
+A moved target or an unverified replay returns `merge.stale_plan` rather than
+landing unverified history. This includes changed picks, a missing reflog,
+a replay finished outside Pando, and active state that Pando cannot verify
+(for example, an older apply-backend restack, a non-pick todo, or a completed
+pick with no resulting commit). An older V3 journal without replay evidence
+still decodes, but an unvalidated restack needs manual reconciliation. V1
+and V2 journals keep the ordinary rebase.
 
 ### Retry and recovery
 

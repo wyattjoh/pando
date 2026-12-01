@@ -1518,21 +1518,22 @@ struct MergeJournal {
 }
 
 const STALE_RESTACK_TARGET: &str = "the target no longer matches the journaled restack; restore the original target or reconcile the lifecycle journal before retrying";
-const UNPROVEN_RESTACK: &str = "Git does not show the journaled restack at the current topic; reconcile the topic and lifecycle journal before retrying";
+const UNPROVEN_RESTACK: &str = "Git does not show the journaled restack and replay sequence at the current topic; reconcile the topic and lifecycle journal before retrying";
 
 impl MergeJournal {
     fn owns_active_restack(&self, mutation: LifecycleMutation<'_>, head: &str) -> Result<bool> {
-        let Some((checkpoint, original_tip)) = self
-            .restack
-            .as_ref()
-            .zip(self.pre_rebase_source_tip.as_deref())
-        else {
+        let (Some(checkpoint), Some(original_tip), Some(parent_tip)) = (
+            &self.restack,
+            &self.pre_rebase_source_tip,
+            &self.rebase_upstream,
+        ) else {
             return Ok(false);
         };
         mutation.owns_active_restack(
             &self.source_branch,
             original_tip,
             &checkpoint.target_commit,
+            parent_tip,
             &checkpoint.id,
             head,
         )
