@@ -1757,7 +1757,7 @@ pub(crate) fn execute_removal_with_observations(
         };
         let branch = removal_label(&target.worktree);
         let scale = measured_size(sizes, &target.worktree.path)
-            .map_or_else(String::new, |size| format!(" ({size})"));
+            .map_or_else(String::new, |size| format!(" (up to {size})"));
         observations.progress_started(
             &format!("Removing {branch}{scale}"),
             &format!("Removed {branch}{scale}"),
@@ -2123,7 +2123,7 @@ fn execute_reported_removal(plan: &RemovalPlan, report: &RemovalReport<'_>) -> R
     let count = plan.targets.len();
     let reclaimed = size::Total::of(sizes.iter().map(|(_, size)| size));
     let _ = ui::finish(ui::success_style().apply_to(format!(
-        "Removed {count} worktree{}; branches retained. Reclaimed {reclaimed}.",
+        "Removed {count} worktree{}; branches retained. Reclaimed up to {reclaimed}.",
         plural(count)
     )));
     Ok(())
@@ -2173,7 +2173,7 @@ fn measure_targets(
         let total = size::Total::of(sizes.iter().map(|(_, size)| size));
         let _ = progress.complete(
             &format!(
-                "Measured {} worktree{} ({total})",
+                "Measured {} worktree{} (up to {total})",
                 sizes.len(),
                 plural(sizes.len())
             ),

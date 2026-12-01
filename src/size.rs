@@ -1,9 +1,10 @@
 //! Disk measurement for worktree directories.
 //!
-//! Sizes are presentation-only: they tell a person how much space a removal
-//! returns and never decide whether one happens. `clean` measures in the
-//! background to fill its picker; `remove` measures its targets before deleting
-//! them so its progress can say how much data is going.
+//! Sizes are presentation-only: they tell a person how much data a removal may
+//! reclaim and never decide whether one happens. Totals are upper bounds because
+//! allocated blocks shared through clones or reflinks count in every tree. `clean`
+//! measures in the background to fill its picker; `remove` measures its targets
+//! before deleting them so its progress can describe how much data is going.
 
 use std::{
     collections::HashSet,

@@ -26,9 +26,11 @@ destination.
 
 Human runs measure every target in one timed step before mutating, then show a
 timed step per removal naming the worktree and how much data is going, and
-close with the total reclaimed. Sizes count allocated blocks, count a
-hard-linked file once, never follow symlinks, and exclude nested registered
-worktrees; `~` marks a total that skipped an unreadable subtree. JSON removal
+close with the total reclaimed up to the displayed upper bound. Shared clone or
+reflink blocks count in every tree, so every displayed size and total is an
+upper bound, not a promise of reclaimed space. Sizes count allocated blocks,
+count a hard-linked file once, never follow symlinks, and exclude nested
+registered worktrees; `~` marks a total that skipped an unreadable subtree. JSON removal
 measures nothing and its contract is unchanged.
 
 Both JSON modes are supported; agents use versioned request mode.
@@ -58,11 +60,12 @@ stdout when the current worktree is among the targets. Human output only —
 explicit branch names instead.
 
 The picker lists every registered worktree except the primary, with a `SIZE`
-column giving the disk each one occupies. Sizes are measured in the
+column giving an upper bound on the disk its removal may reclaim (`up to` each
+value). Sizes are measured in the
 background and appear as they land; they count allocated blocks, count a file
 reached through a second hard link once, never follow symlinks, and exclude
-any nested registered worktree, so a value is the space the removal actually
-returns. `~` marks a total that skipped an unreadable subtree.
+any nested registered worktree, so shared clone or reflink blocks count in every tree and each value is an
+upper bound, not the space the removal will necessarily reclaim. `~` marks a total that skipped an unreadable subtree.
 
 Each row carries one state glyph — `◼` checked, `◻` unchecked, `✕` not
 removable — and the cursor rides the rail as `❯`, so both stay legible with
@@ -85,8 +88,8 @@ uncommitted changes or initialized submodules can be checked; the confirmation
 names every affected worktree before discarding its contents, and defaults to
 "no". Force authorization applies only to those named paths, not the entire batch.
 
-Removal then reports a timed step per worktree naming its size, and the outro
-reports the total reclaimed. The picker's measurements are handed to the
+Removal then reports a timed step per worktree naming its size as `up to`, and
+the outro reports the total reclaimed up to its displayed upper bound. The picker's measurements are handed to the
 removal, so `clean` never walks the same trees twice. Removal is fail-fast, so
 a batch that stops partway reports each target as removed, failed, or not
 attempted, and suggests rerunning.

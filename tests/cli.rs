@@ -1442,15 +1442,15 @@ fn lifecycle_completion_uses_semantic_success_without_polluting_stdout() {
     let (open, _) = styled.split_once('\u{0}').unwrap();
     assert!(
         removed.stderr.contains(&format!(
-            "{open}Removed 1 worktree; branches retained. Reclaimed "
+            "{open}Removed 1 worktree; branches retained. Reclaimed up to "
         )),
         "{}",
         removed.stderr
     );
     let plain = console::strip_ansi_codes(&removed.stderr).into_owned();
-    assert!(plain.contains("Measured 1 worktree ("), "{plain}");
-    assert!(plain.contains("Removing feature ("), "{plain}");
-    assert!(plain.contains("Removed feature ("), "{plain}");
+    assert!(plain.contains("Measured 1 worktree (up to "), "{plain}");
+    assert!(plain.contains("Removing feature (up to "), "{plain}");
+    assert!(plain.contains("Removed feature (up to "), "{plain}");
     git(&repo.main, ["show-ref", "--verify", "refs/heads/feature"]);
 
     let topic = repo.add_worktree("merge-topic", "merge-topic");
@@ -12659,6 +12659,7 @@ fn clean_lists_topic_worktrees_with_a_size_column_and_omits_the_primary() {
     assert!(stderr.contains("Select worktrees to remove"), "{stderr}");
     assert!(stderr.contains("SIZE"), "{stderr}");
     assert!(stderr.contains("feature"), "{stderr}");
+    assert!(stderr.contains("up to"), "{stderr}");
     assert!(!stderr.contains("main"), "{stderr}");
     assert!(stderr.contains("cleanup cancelled"), "{stderr}");
     assert!(!stderr.contains("panicked"), "{stderr}");
@@ -12740,7 +12741,7 @@ fn clean_removes_the_selected_worktree_and_reports_the_space_reclaimed() {
         stderr.contains("Removed 1 worktree; branches retained."),
         "{stderr}"
     );
-    assert!(stderr.contains("Reclaimed"), "{stderr}");
+    assert!(stderr.contains("Reclaimed up to "), "{stderr}");
     assert!(!repo.linked.exists(), "{stderr}");
     assert!(has_branch(&repo.main, "feature"), "{stderr}");
 }
@@ -12789,7 +12790,7 @@ fn clean_dry_run_previews_the_plan_without_removing_anything() {
     assert!(output.status.success(), "{}", output.stderr);
     assert_eq!(output.stdout, "");
     let stderr = console::strip_ansi_codes(&output.stderr).into_owned();
-    assert!(stderr.contains("Would reclaim"), "{stderr}");
+    assert!(stderr.contains("Would reclaim up to "), "{stderr}");
     assert!(
         stderr.contains("Would remove worktree for feature"),
         "{stderr}"
@@ -12927,8 +12928,8 @@ fn clean_reuses_its_own_measurements_instead_of_walking_again() {
     assert!(output.status.success(), "{}", output.stderr);
     let plain = console::strip_ansi_codes(&output.stderr).into_owned();
     assert!(!plain.contains("Measuring"), "{plain}");
-    assert!(plain.contains("Removing feature ("), "{plain}");
-    assert!(plain.contains("Removed feature ("), "{plain}");
+    assert!(plain.contains("Removing feature (up to "), "{plain}");
+    assert!(plain.contains("Removed feature (up to "), "{plain}");
     assert!(!repo.linked.exists(), "{plain}");
 }
 
@@ -12950,10 +12951,13 @@ fn remove_reports_progress_and_size_for_every_target() {
     assert_eq!(output.stdout, "");
     let plain = console::strip_ansi_codes(&output.stderr).into_owned();
     assert!(plain.contains("Measuring 2 worktrees"), "{plain}");
-    assert!(plain.contains("Removing feature ("), "{plain}");
-    assert!(plain.contains("Removing second-progress (5"), "{plain}");
+    assert!(plain.contains("Removing feature (up to "), "{plain}");
     assert!(
-        plain.contains("Removed 2 worktrees; branches retained. Reclaimed "),
+        plain.contains("Removing second-progress (up to 5"),
+        "{plain}"
+    );
+    assert!(
+        plain.contains("Removed 2 worktrees; branches retained. Reclaimed up to "),
         "{plain}"
     );
     assert!(!repo.linked.exists(), "{plain}");

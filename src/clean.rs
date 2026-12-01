@@ -113,7 +113,7 @@ fn apply(picker: &CleanPicker, selected: &[usize], dry_run: bool) -> Result<()> 
         ui::warning(warning)?;
     }
     let prompt = format!(
-        "Remove {} worktree{} and reclaim {reclaim}?",
+        "Remove {} worktree{} and reclaim up to {reclaim}?",
         paths.len(),
         plural(paths.len())
     );
@@ -126,7 +126,7 @@ fn apply(picker: &CleanPicker, selected: &[usize], dry_run: bool) -> Result<()> 
         return Err(ui::declined_noop("Cleanup declined.", "Nothing removed."));
     }
     if dry_run {
-        ui::info(format!("Would reclaim {reclaim}."))?;
+        ui::info(format!("Would reclaim up to {reclaim}."))?;
     }
     // The picker already walked these trees, so removal reuses the measurements
     // instead of paying for a second walk of the same directories.
@@ -413,7 +413,7 @@ impl CleanPicker {
         let sizes: Vec<String> = self
             .candidates
             .iter()
-            .map(|candidate| candidate.size.to_string())
+            .map(|candidate| format!("up to {}", candidate.size))
             .collect();
         render::sized_menu(&rows, &sizes, &self.order, self.sort.shared())
     }
