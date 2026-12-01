@@ -16,8 +16,9 @@ use std::{
 
 use anyhow::{Context, Result, anyhow, bail};
 use chrono::{DateTime, FixedOffset};
+use sha2::{Digest, Sha256};
 
-use crate::{Condition, Worktree, WorktreeKind, debug};
+use crate::{Condition, Worktree, WorktreeKind, debug, hash};
 
 /// Private execution kernel for the installed Git executable.
 ///
@@ -109,6 +110,11 @@ impl GitProcess {
 
     fn suppress_editor(mut self) -> Self {
         self.command.env("GIT_EDITOR", "true");
+        self
+    }
+
+    fn restack_reflog_action(mut self, id: &str) -> Self {
+        self.command.env("GIT_REFLOG_ACTION", restack_action(id));
         self
     }
 
@@ -397,7 +403,7 @@ impl<'cwd> LifecycleMutation<'cwd> {
     }
 
     fn run(self, args: &[&str], operation: &str, output: LifecycleOutput) -> Result<String> {
-        run_lifecycle_git(self.cwd, args, operation, output)
+        run_lifecycle_git(self.cwd, GitProcess::new(self.cwd, args), operation, output)
     }
 
     pub(crate) fn switch_branch(self, branch: &str, output: LifecycleOutput) -> Result<String> {
@@ -429,6 +435,7 @@ impl<'cwd> LifecycleMutation<'cwd> {
         self,
         target: &str,
         parent_tip: &str,
+        id: &str,
         autostash: bool,
         output: LifecycleOutput,
     ) -> Result<String> {
@@ -437,33 +444,90 @@ impl<'cwd> LifecycleMutation<'cwd> {
             args.push("--autostash");
         }
         args.extend(["--onto", target, parent_tip]);
-        self.run(&args, "restack", output)
+        let process = GitProcess::new(self.cwd, args).restack_reflog_action(id);
+        run_lifecycle_git(self.cwd, process, "restack", output)
     }
 
     pub(crate) fn continue_rebase(self, output: LifecycleOutput) -> Result<String> {
         self.run(&["rebase", "--continue"], "continue rebase", output)
     }
 
-    pub(crate) fn rebase_in_progress(self) -> Result<bool> {
-        let git_dir = worktree_identity(self.cwd)
-            .with_context(|| format!("failed to inspect rebase state in {}", self.cwd.display()))?;
-        Ok(git_dir.join("rebase-merge").exists() || git_dir.join("rebase-apply").exists())
+    pub(crate) fn continue_restack(self, id: &str, output: LifecycleOutput) -> Result<String> {
+        let process = GitProcess::new(self.cwd, ["rebase", "--continue"]).restack_reflog_action(id);
+        run_lifecycle_git(self.cwd, process, "continue restack", output)
     }
 
-    /// Verifies the identities Git pinned when an in-progress rebase started.
-    pub(crate) fn rebase_matches(self, original_tip: &str, target_tip: &str) -> Result<bool> {
-        let git_dir = worktree_identity(self.cwd)?;
-        for backend in ["rebase-merge", "rebase-apply"] {
-            let state = git_dir.join(backend);
-            if !state.is_dir() {
-                continue;
-            }
-            return Ok(
-                fs::read_to_string(state.join("orig-head"))?.trim() == original_tip
-                    && fs::read_to_string(state.join("onto"))?.trim() == target_tip,
-            );
-        }
-        Ok(false)
+    pub(crate) fn rebase_in_progress(self) -> Result<bool> {
+        Ok(self.rebase_state()?.is_some())
+    }
+
+    fn rebase_state(self) -> Result<Option<PathBuf>> {
+        let git_dir = worktree_identity(self.cwd)
+            .with_context(|| format!("failed to inspect rebase state in {}", self.cwd.display()))?;
+        Ok(["rebase-merge", "rebase-apply"]
+            .into_iter()
+            .map(|backend| git_dir.join(backend))
+            .find(|state| state.exists()))
+    }
+
+    /// `orig-head` and `onto` alone do not identify the replay boundary. Only
+    /// Pando's pinned command (or one of its continuations) tags the HEAD log.
+    pub(crate) fn owns_active_restack(
+        self,
+        branch: &str,
+        original_tip: &str,
+        target_tip: &str,
+        id: &str,
+        head: &str,
+    ) -> Result<bool> {
+        let Some(state) = self.rebase_state()? else {
+            return Ok(false);
+        };
+        let source_ref = format!("refs/heads/{branch}");
+        let matches = |file, expected| {
+            fs::read_to_string(state.join(file)).is_ok_and(|value| value.trim() == expected)
+        };
+        let action = restack_action(id);
+        Ok(matches("orig-head", original_tip)
+            && matches("onto", target_tip)
+            && matches("head-name", &source_ref)
+            && branch_commit_observed(self.cwd, &source_ref).is_ok_and(|tip| tip == original_tip)
+            && latest_reflog_matches(self.cwd, "HEAD", head, |message| {
+                message.strip_prefix(&action).is_some_and(|suffix| {
+                    suffix.split_once(": ").is_some_and(|(step, _)| {
+                        matches!(
+                            step,
+                            " (start)" | " (pick)" | " (continue)" | " (reset)" | " (merge)"
+                        )
+                    })
+                })
+            }))
+    }
+
+    /// An unchanged commit alone cannot distinguish an unstarted restack from
+    /// a completed replay whose result was later reset to the original tip.
+    pub(crate) fn restack_origin_stamp(self, branch: &str, tip: &str) -> Option<String> {
+        let source_ref = format!("refs/heads/{branch}");
+        let entries = reflog_excerpt(self.cwd, &source_ref, "-2", "--format=%H%x00%gD%x00%gs")?;
+        let (newest, _) = entries.split_once('\0')?;
+        (newest == tip).then(|| hash::encode_hex(&Sha256::digest(entries.as_bytes())))
+    }
+
+    /// Git records the actual branch update at rebase completion. Do not infer
+    /// success from a rewritten-looking HEAD or adopt a native manual replay.
+    pub(crate) fn observed_restack_finish(
+        self,
+        branch: &str,
+        target_tip: &str,
+        id: &str,
+        head: &str,
+    ) -> bool {
+        let source_ref = format!("refs/heads/{branch}");
+        let message = format!(
+            "{} (finish): {source_ref} onto {target_tip}",
+            restack_action(id)
+        );
+        latest_reflog_matches(self.cwd, &source_ref, head, |actual| actual == message)
     }
 
     pub(crate) fn stage_all(self) -> Result<()> {
@@ -1628,9 +1692,9 @@ fn fetch_base_ref(cwd: &Path, base: &BaseRef) -> Result<String> {
         branch = base.branch,
         remote = base.remote,
     );
-    run_lifecycle_git(
+    let process = GitProcess::new(
         cwd,
-        &[
+        [
             "fetch",
             "--no-tags",
             "--no-prune",
@@ -1640,6 +1704,10 @@ fn fetch_base_ref(cwd: &Path, base: &BaseRef) -> Result<String> {
             &base.remote,
             &refspec,
         ],
+    );
+    run_lifecycle_git(
+        cwd,
+        process,
         &format!("fetch of {}", base.reference()),
         LifecycleOutput::Captured,
     )
@@ -1712,11 +1780,11 @@ fn branch_commit_observed(cwd: &Path, branch: &str) -> Result<String> {
 /// message Git already recorded.
 fn run_lifecycle_git(
     cwd: &Path,
-    args: &[&str],
+    process: GitProcess,
     operation: &str,
     output: LifecycleOutput,
 ) -> Result<String> {
-    let process = GitProcess::new(cwd, args).suppress_editor();
+    let process = process.suppress_editor();
     let execution = match output {
         LifecycleOutput::Captured => process
             .captured_inheriting_stdin()
@@ -1765,6 +1833,42 @@ fn combined_output(output: &Output) -> String {
         })
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+fn restack_action(id: &str) -> String {
+    format!("pando restack {id}")
+}
+
+fn latest_reflog_matches(
+    cwd: &Path,
+    reference: &str,
+    commit: &str,
+    matches: impl FnOnce(&str) -> bool,
+) -> bool {
+    reflog_excerpt(cwd, reference, "-1", "--format=%H%x00%gs").is_some_and(|entry| {
+        entry
+            .split_once('\0')
+            .is_some_and(|(oid, message)| oid == commit && matches(message))
+    })
+}
+
+fn reflog_excerpt(cwd: &Path, reference: &str, limit: &str, format: &str) -> Option<String> {
+    git_stdout(
+        cwd,
+        [
+            "reflog",
+            "show",
+            "--no-color",
+            "--no-decorate",
+            "--no-show-signature",
+            "--date=raw",
+            limit,
+            format,
+            reference,
+            "--",
+        ],
+    )
+    .ok()
 }
 
 fn ancestry_observed(cwd: &Path, ancestor: &str, descendant: &str) -> Result<bool> {

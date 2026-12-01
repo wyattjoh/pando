@@ -219,9 +219,18 @@ When the selected target is the recorded parent (including an explicit
 Choosing a different target uses the ordinary rebase, preserving unlanded
 parent commits instead of dropping them. The human dry run names the restack
 upstream; JSON reports it as `context.rebase_upstream` when present. The
-pre-rebase squash count excludes the old parent commits. The journal pins
-this upstream for retries even if the parent record changes. Older V1 and V2
-journals keep the ordinary rebase.
+pre-rebase squash count excludes the old parent commits. The journal pins the
+upstream, original topic commit, and exact target commit even if the parent
+record changes. After a conflict, stage the resolution and repeat the same
+`pando merge` command so Pando can continue the pinned replay.
+
+Pando uses Git's reflog to identify its replay after an interruption. If the
+target moved or the replay cannot be verified (for example, the reflog is
+missing or you finished with native `git rebase --continue`), retry returns
+`merge.stale_plan` rather than replaying again or landing unverified history.
+An older V3 journal without replay evidence still decodes, but an unvalidated
+restack needs manual reconciliation. V1 and V2 journals keep the ordinary
+rebase.
 
 ### Retry and recovery
 

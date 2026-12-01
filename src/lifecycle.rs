@@ -7,6 +7,7 @@ use std::{
     io::{self, Write},
     os::unix::ffi::{OsStrExt, OsStringExt},
     path::{Path, PathBuf},
+    time::{SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::{Context, Result, bail};
@@ -920,6 +921,94 @@ fn plan_restack_upstream(
     Ok((!history.is_ancestor(tip, target_commit)?).then(|| tip.to_owned()))
 }
 
+fn restack_needs_start(
+    state: &MergeJournal,
+    repository: &Repository,
+    mutation: LifecycleMutation<'_>,
+    source_commit: &str,
+    target_commit: &str,
+    rebase_active: bool,
+    integration_observed: bool,
+) -> PreflightResult<bool> {
+    let unproven = || preflight(PreflightFailureKind::StalePlan, UNPROVEN_RESTACK);
+    if integration_observed {
+        return if rebase_active {
+            Err(unproven())
+        } else {
+            Ok(false)
+        };
+    }
+    // Until integration is observed, the target must still be the original onto.
+    let pinned_target = state
+        .restack
+        .as_ref()
+        .map(|checkpoint| &checkpoint.target_commit)
+        .or(state.validated_target.as_ref());
+    let Some(pinned_target) = pinned_target else {
+        return Err(preflight(
+            PreflightFailureKind::StalePlan,
+            "the restack journal does not record the original target commit; reconcile the lifecycle journal before retrying",
+        ));
+    };
+    if pinned_target != target_commit {
+        return Err(preflight(
+            PreflightFailureKind::StalePlan,
+            STALE_RESTACK_TARGET,
+        ));
+    }
+    if rebase_active {
+        return if state.owns_active_restack(mutation, source_commit)? {
+            Ok(false)
+        } else {
+            Err(unproven())
+        };
+    }
+    if repository.current_branch().ok() != Some(state.source_branch.as_str()) {
+        return Err(unproven());
+    }
+    if state.validated_source.is_some() && state.validated_target.is_some() {
+        return Ok(false);
+    }
+    let checkpoint = state.restack.as_ref().ok_or_else(unproven)?;
+    match &state.squash {
+        // The squash checkpoint is written only after replay. The squash
+        // operation itself verifies the exact commit or recoverable index tree.
+        SquashStateV2::Prepared { checkpoint } if checkpoint.target_commit == target_commit => {
+            Ok(false)
+        }
+        SquashStateV2::Completed { resulting_commit } if resulting_commit == source_commit => {
+            Ok(false)
+        }
+        SquashStateV2::NotStarted | SquashStateV2::Skipped { .. } => {
+            if mutation.observed_restack_finish(
+                &state.source_branch,
+                target_commit,
+                &checkpoint.id,
+                source_commit,
+            ) {
+                Ok(false)
+            } else if state.pre_rebase_source_tip.as_deref() == Some(source_commit)
+                && checkpoint
+                    .source_reflog_stamp
+                    .as_ref()
+                    .is_some_and(|stamp| {
+                        mutation
+                            .restack_origin_stamp(&state.source_branch, source_commit)
+                            .as_ref()
+                            == Some(stamp)
+                    })
+            {
+                // A parent rewind can need a restack even though onto already
+                // is an ancestor of the original topic. Do not test ancestry here.
+                Ok(true)
+            } else {
+                Err(unproven())
+            }
+        }
+        _ => Err(unproven()),
+    }
+}
+
 /// Performs all lifecycle checks without changing Git, trust, hooks, or the journal.
 ///
 /// # Errors
@@ -1007,6 +1096,13 @@ fn plan_merge(
             config.target_branch_source,
         )
         .map_err(|error| match error {
+            TargetError::Invalid(_)
+                if journal
+                    .as_ref()
+                    .is_some_and(|s| s.rebase_upstream.is_some()) =>
+            {
+                preflight(PreflightFailureKind::StalePlan, STALE_RESTACK_TARGET)
+            }
             TargetError::Invalid(error) => preflight(
                 PreflightFailureKind::InvalidTarget,
                 format!("{error:#}; create the target branch locally with git branch <branch>"),
@@ -1095,17 +1191,6 @@ fn plan_merge(
     }
     let cleanup_pending =
         journal.as_ref().is_some_and(|state| state.cleanup_pending) || integration_observed;
-    // Once the target has been fast-forwarded, its worktree is only the
-    // destination, so local changes there no longer block cleanup.
-    if !in_place && !cleanup_pending {
-        check_target_worktree(
-            &repository,
-            &target,
-            target_source,
-            parent_branch.as_deref(),
-            &target_worktree,
-        )?;
-    }
     let rebase_upstream = match &journal {
         Some(state) => state.rebase_upstream.clone(),
         None => plan_restack_upstream(
@@ -1117,42 +1202,37 @@ fn plan_merge(
             &target_commit,
         )?,
     };
-    // A parent rewind can require a restack even when the target is already
-    // an ancestor of the original topic. A changed tip is only eligible for
-    // recovery if it contains the target but not the old parent history.
-    let restack_pending = rebase_upstream.is_some()
-        && journal.as_ref().is_none_or(|state| {
-            state.pre_rebase_source_tip.as_deref() == Some(source_commit.as_str())
-        });
+    let restack_pending = match (&journal, &rebase_upstream) {
+        (Some(state), Some(_)) => restack_needs_start(
+            state,
+            &repository,
+            mutation,
+            &source_commit,
+            &target_commit,
+            rebase_active,
+            integration_observed,
+        )?,
+        (None, Some(_)) => true,
+        (_, None) => false,
+    };
+    // Once the target has been fast-forwarded, its worktree is only the
+    // destination, so local changes there no longer block cleanup.
+    if !in_place && !cleanup_pending {
+        check_target_worktree(
+            &repository,
+            &target,
+            target_source,
+            parent_branch.as_deref(),
+            &target_worktree,
+        )?;
+    }
     let needs_rebase = !cleanup_pending
         && !rebase_active
-        && (restack_pending || !current_history.is_ancestor(&target_commit, &source_commit)?);
-    if let (Some(state), Some(upstream)) = (&journal, rebase_upstream.as_deref()) {
-        if rebase_active {
-            let matches_plan = state
-                .pre_rebase_source_tip
-                .as_deref()
-                .map(|original_tip| mutation.rebase_matches(original_tip, &target_commit))
-                .transpose()?
-                .unwrap_or(false);
-            if !matches_plan {
-                return Err(preflight(
-                    PreflightFailureKind::StalePlan,
-                    "the in-progress restack no longer matches the journaled topic or the current target; restore the original target or reconcile the rebase before retrying",
-                ));
-            }
-        } else if !cleanup_pending
-            && !restack_pending
-            && (needs_rebase
-                || (state.validated_source.is_none()
-                    && recorded_tip_in_topic(current_history, upstream, &source_commit)?))
-        {
-            return Err(preflight(
-                PreflightFailureKind::StalePlan,
-                "the topic changed since the restack was planned and does not match the expected history; reconcile the restack before retrying",
-            ));
-        }
-    }
+        && if rebase_upstream.is_some() {
+            restack_pending
+        } else {
+            !current_history.is_ancestor(&target_commit, &source_commit)?
+        };
     if needs_rebase && policy.no_rebase {
         return Err(preflight(
             PreflightFailureKind::NotFastForwardable,
@@ -1425,6 +1505,7 @@ struct MergeJournal {
     target_source: Option<MergeTargetSource>,
     rebase_upstream: Option<String>,
     pre_rebase_source_tip: Option<String>,
+    restack: Option<RestackCheckpoint>,
     no_rebase: bool,
     no_remove: bool,
     no_squash: bool,
@@ -1434,6 +1515,51 @@ struct MergeJournal {
     cleanup_pending: bool,
     validated_source: Option<String>,
     validated_target: Option<String>,
+}
+
+const STALE_RESTACK_TARGET: &str = "the target no longer matches the journaled restack; restore the original target or reconcile the lifecycle journal before retrying";
+const UNPROVEN_RESTACK: &str = "Git does not show the journaled restack at the current topic; reconcile the topic and lifecycle journal before retrying";
+
+impl MergeJournal {
+    fn owns_active_restack(&self, mutation: LifecycleMutation<'_>, head: &str) -> Result<bool> {
+        let Some((checkpoint, original_tip)) = self
+            .restack
+            .as_ref()
+            .zip(self.pre_rebase_source_tip.as_deref())
+        else {
+            return Ok(false);
+        };
+        mutation.owns_active_restack(
+            &self.source_branch,
+            original_tip,
+            &checkpoint.target_commit,
+            &checkpoint.id,
+            head,
+        )
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct RestackCheckpoint {
+    target_commit: String,
+    id: String,
+    #[serde(deserialize_with = "required_option")]
+    source_reflog_stamp: Option<String>,
+}
+
+impl RestackCheckpoint {
+    fn new(target_commit: String, source_reflog_stamp: Option<String>) -> Self {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        Self {
+            target_commit,
+            id: format!("{nanos}-{}", std::process::id()),
+            source_reflog_stamp,
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -1502,6 +1628,8 @@ struct MergeJournalV3 {
     rebase_upstream: Option<String>,
     #[serde(deserialize_with = "required_option")]
     pre_rebase_source_tip: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    restack: Option<RestackCheckpoint>,
     no_rebase: bool,
     no_remove: bool,
     no_squash: bool,
@@ -2774,6 +2902,17 @@ fn run_rebase_step(
     diagnostics: &mut Vec<MergeDiagnostic>,
     observations: &mut journaled_merge::Observations,
 ) -> std::result::Result<(), DriverStepFailure> {
+    if plan.context.rebase_active
+        && state.rebase_upstream.is_some()
+        && !state
+            .owns_active_restack(mutation, &plan.context.source_commit)
+            .map_err(|error| DriverStepFailure::new(MergeExecutionFailureKind::StalePlan, error))?
+    {
+        return Err(DriverStepFailure::new(
+            MergeExecutionFailureKind::StalePlan,
+            UNPROVEN_RESTACK,
+        ));
+    }
     effects.mark(MergeAction::Rebase, true, false);
     let rebase_result = if plan.context.rebase_active {
         observe_merge_git(
@@ -2781,7 +2920,10 @@ fn run_rebase_step(
             "Continuing rebase...",
             "Continued rebase",
             "Failed to continue the rebase",
-            |output| mutation.continue_rebase(output),
+            |output| match &state.restack {
+                Some(checkpoint) => mutation.continue_restack(&checkpoint.id, output),
+                None => mutation.continue_rebase(output),
+            },
         )
     } else {
         observe_merge_git(
@@ -2792,7 +2934,14 @@ fn run_rebase_step(
             |output| {
                 let autostash = matches!(changes, journaled_merge::ChangePolicy::IncludeAll);
                 if let Some(upstream) = &state.rebase_upstream {
-                    mutation.restack(&plan.context.target_commit, upstream, autostash, output)
+                    let checkpoint = state.restack.as_ref().context(UNPROVEN_RESTACK)?;
+                    mutation.restack(
+                        &checkpoint.target_commit,
+                        upstream,
+                        &checkpoint.id,
+                        autostash,
+                        output,
+                    )
                 } else if autostash {
                     mutation.rebase_onto_autostash(&state.target_branch, output)
                 } else {
@@ -3227,6 +3376,15 @@ fn execute_merge(
             target_source: Some(plan.context.target_source),
             rebase_upstream: plan.context.rebase_upstream.clone(),
             pre_rebase_source_tip: Some(plan.context.source_commit.clone()),
+            restack: plan.context.rebase_upstream.as_ref().map(|_| {
+                RestackCheckpoint::new(
+                    plan.context.target_commit.clone(),
+                    current_mutation.restack_origin_stamp(
+                        &plan.context.source_branch,
+                        &plan.context.source_commit,
+                    ),
+                )
+            }),
             no_rebase: plan.context.policy.no_rebase,
             no_remove: plan.context.policy.no_remove,
             no_squash: plan.context.policy.no_squash,
@@ -4216,6 +4374,7 @@ fn decode_journal(bytes: &[u8]) -> Result<MergeJournal> {
                 target_source: None,
                 rebase_upstream: None,
                 pre_rebase_source_tip: None,
+                restack: None,
                 no_rebase: dto.no_rebase,
                 no_remove: dto.no_remove,
                 no_squash: dto.no_squash,
@@ -4244,6 +4403,7 @@ fn decode_journal(bytes: &[u8]) -> Result<MergeJournal> {
                 target_source: None,
                 rebase_upstream: None,
                 pre_rebase_source_tip: None,
+                restack: None,
                 no_rebase: dto.no_rebase,
                 no_remove: dto.no_remove,
                 no_squash: dto.no_squash,
@@ -4269,6 +4429,7 @@ fn decode_journal(bytes: &[u8]) -> Result<MergeJournal> {
                 target_source: dto.target_source,
                 rebase_upstream: dto.rebase_upstream,
                 pre_rebase_source_tip: dto.pre_rebase_source_tip,
+                restack: dto.restack,
                 no_rebase: dto.no_rebase,
                 no_remove: dto.no_remove,
                 no_squash: dto.no_squash,
@@ -4402,6 +4563,7 @@ fn write_journal(common_dir: &Path, state: &MergeJournal) -> Result<()> {
         target_source: state.target_source,
         rebase_upstream: state.rebase_upstream.clone(),
         pre_rebase_source_tip: state.pre_rebase_source_tip.clone(),
+        restack: state.restack.clone(),
         no_rebase: v2.no_rebase,
         no_remove: v2.no_remove,
         no_squash: v2.no_squash,
@@ -4581,16 +4743,22 @@ mod journal_tests {
     }
 
     #[test]
-    fn version_three_round_trips_pinned_target_and_future_fields() {
+    fn version_three_round_trips_pinned_restack_and_accepts_older_shape() {
         let mut state = decode_journal(V2.as_bytes()).unwrap();
         assert!(state.into.is_none());
         assert!(state.target_source.is_none());
         assert!(state.rebase_upstream.is_none());
         assert!(state.pre_rebase_source_tip.is_none());
+        assert!(state.restack.is_none());
         state.into = Some("integration".into());
         state.target_source = Some(MergeTargetSource::Argument);
         state.rebase_upstream = Some("parent-tip".into());
         state.pre_rebase_source_tip = Some("topic-tip".into());
+        state.restack = Some(RestackCheckpoint {
+            target_commit: "target-tip".into(),
+            id: "attempt-1".into(),
+            source_reflog_stamp: Some("stamp".into()),
+        });
         let directory = tempfile::tempdir().unwrap();
         write_journal(directory.path(), &state).unwrap();
         let bytes = fs::read(journal_path(directory.path(), &state.topic_identity)).unwrap();
@@ -4601,6 +4769,21 @@ mod journal_tests {
         assert_eq!(decoded.target_source, Some(MergeTargetSource::Argument));
         assert_eq!(decoded.rebase_upstream.as_deref(), Some("parent-tip"));
         assert_eq!(decoded.pre_rebase_source_tip.as_deref(), Some("topic-tip"));
+        let checkpoint = decoded.restack.unwrap();
+        assert_eq!(checkpoint.target_commit, "target-tip");
+        assert_eq!(checkpoint.id, "attempt-1");
+        assert_eq!(checkpoint.source_reflog_stamp.as_deref(), Some("stamp"));
+        let mut older = value.clone();
+        older.as_object_mut().unwrap().remove("restack");
+        assert!(
+            decode_journal(&serde_json::to_vec(&older).unwrap())
+                .unwrap()
+                .restack
+                .is_none()
+        );
+        let mut unknown_nested = value.clone();
+        unknown_nested["restack"]["unexpected"] = serde_json::json!(true);
+        assert!(decode_journal(&serde_json::to_vec(&unknown_nested).unwrap()).is_err());
         let mut missing = value.clone();
         missing.as_object_mut().unwrap().remove("into");
         assert!(decode_journal(&serde_json::to_vec(&missing).unwrap()).is_err());

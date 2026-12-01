@@ -6,6 +6,7 @@ use std::{
         unix::{
             ffi::OsStrExt,
             fs::{PermissionsExt, symlink},
+            process::ExitStatusExt,
         },
     },
     path::{Path, PathBuf},
@@ -2051,29 +2052,110 @@ fn restack_conflict_retry_refuses_parent_drift_before_continuing() {
     );
     fs::write(repo.linked.join("README.md"), "resolved child\n").unwrap();
     git(&repo.linked, ["add", "README.md"]);
-    let detached = git_output(&repo.linked, ["rev-parse", "HEAD"]);
-    let journal_path = merge_journal_path(&repo);
-    let before = fs::read(&journal_path).unwrap();
     commit_merge_file(&repo.main, "new-target.txt", "new\n", "parent advanced");
-    let advanced = git_output(&repo.main, ["rev-parse", "HEAD"]);
 
-    let retried = restack_request(&repo, &input);
-    assert_eq!(retried.status.code(), Some(1));
-    let value = assert_json_pure(&retried);
-    assert_eq!(value["error"]["code"], "merge.stale_plan", "{value}");
-    assert_eq!(value["effects"], serde_json::json!([]));
-    assert_eq!(git_output(&repo.main, ["rev-parse", "HEAD"]), advanced);
-    assert_eq!(git_output(&repo.linked, ["rev-parse", "HEAD"]), detached);
-    assert_eq!(fs::read(journal_path).unwrap(), before);
+    assert_stale_restack_retry(&repo, &input);
 }
 
-fn interrupt_rebase(
+fn kill_during_rebase(
     repo: &Repository,
     input: &serde_json::Value,
     second_arg: &str,
     after_replay: bool,
+) {
+    let injection = if after_replay {
+        "\"$REAL_GIT\" \"$@\" || exit $?; kill -KILL \"$PPID\"; exit 91"
+    } else {
+        "kill -KILL \"$PPID\"; exit 91"
+    };
+    let (_bin, path, real_git) = git_with_injection("rebase", second_arg, injection);
+    let killed = merge_request_with_git(repo, input, &path, &real_git);
+    assert_eq!(killed.status.signal(), Some(libc::SIGKILL), "{killed:?}");
+    assert!(
+        killed.stdout.is_empty() && killed.stderr.is_empty(),
+        "{killed:?}"
+    );
+}
+
+#[test]
+fn restack_retry_after_kill_before_replay_refuses_an_advanced_target() {
+    let (repo, _, _) = restack_fixture(false);
+    let input = serde_json::json!({"no_remove": true});
+    kill_during_rebase(&repo, &input, "--onto", false);
+    commit_merge_file(&repo.main, "new-target.txt", "new\n", "parent advanced");
+
+    assert_stale_restack_retry(&repo, &input);
+}
+
+#[test]
+fn restack_retry_does_not_adopt_a_manual_rebase_with_the_wrong_upstream() {
+    let (repo, upstream, target) = restack_fixture(false);
+    let input = serde_json::json!({"no_remove": true, "no_squash": true});
+    kill_during_rebase(&repo, &input, "--onto", false);
+
+    // Same original source and onto, but this replays the old parent's commit.
+    let source = git_output(&repo.linked, ["rev-parse", "HEAD"]);
+    let wrong_upstream = git_output(&repo.linked, ["rev-parse", &format!("{upstream}^")]);
+    let manual = Command::new("git")
+        .args(["rebase", "--onto", &target, &wrong_upstream])
+        .current_dir(&repo.linked)
+        .output()
+        .unwrap();
+    assert!(!manual.status.success(), "{manual:?}");
+    assert_eq!(git_output(&repo.linked, ["rev-parse", "ORIG_HEAD"]), source);
+    assert_eq!(git_output(&repo.linked, ["rev-parse", "HEAD"]), target);
+    fs::write(repo.linked.join("README.md"), "old parent replayed\n").unwrap();
+    git(&repo.linked, ["add", "README.md"]);
+
+    assert_stale_restack_retry(&repo, &input);
+}
+
+#[test]
+fn restack_retry_after_kill_before_replay_does_not_land_a_replacement_topic() {
+    let (repo, _, target) = restack_fixture(false);
+    let input = serde_json::json!({"no_remove": true});
+    kill_during_rebase(&repo, &input, "--onto", false);
+
+    git(&repo.linked, ["reset", "--hard", &target]);
+    commit_merge_file(
+        &repo.linked,
+        "replacement.txt",
+        "wrong\n",
+        "unrelated replacement",
+    );
+
+    assert_stale_restack_retry(&repo, &input);
+}
+
+fn assert_stale_restack_retry(repo: &Repository, input: &serde_json::Value) {
+    let journal = merge_journal_path(repo);
+    let pinned = fs::read(&journal).unwrap();
+    let target = git_output(&repo.main, ["rev-parse", "HEAD"]);
+    let head = git_output(&repo.linked, ["rev-parse", "HEAD"]);
+    let source = git_output(&repo.linked, ["rev-parse", "refs/heads/feature"]);
+    let status = git_output(&repo.linked, ["status", "--porcelain"]);
+
+    let retried = restack_request(repo, input);
+    assert_eq!(retried.status.code(), Some(1), "{retried:?}");
+    let value = assert_json_pure(&retried);
+    assert_eq!(value["error"]["code"], "merge.stale_plan", "{value}");
+    assert_eq!(value["effects"], serde_json::json!([]));
+    assert_eq!(git_output(&repo.main, ["rev-parse", "HEAD"]), target);
+    assert_eq!(git_output(&repo.linked, ["rev-parse", "HEAD"]), head);
+    assert_eq!(
+        git_output(&repo.linked, ["rev-parse", "refs/heads/feature"]),
+        source
+    );
+    assert_eq!(git_output(&repo.linked, ["status", "--porcelain"]), status);
+    assert_eq!(fs::read(journal).unwrap(), pinned);
+}
+
+fn merge_request_with_git(
+    repo: &Repository,
+    input: &serde_json::Value,
+    path: &str,
+    real_git: &Path,
 ) -> std::process::Output {
-    let (_fake_bin, path, real_git) = injected_git("rebase", second_arg, after_replay);
     json_command_with_env(
         &repo.linked,
         &["merge", "--input-output", "json"],
@@ -2081,8 +2163,8 @@ fn interrupt_rebase(
         &[
             ("HOME", repo.temp.path()),
             ("XDG_CONFIG_HOME", repo.temp.path()),
-            ("PATH", Path::new(&path)),
-            ("REAL_GIT", &real_git),
+            ("PATH", Path::new(path)),
+            ("REAL_GIT", real_git),
         ],
     )
 }
@@ -2091,46 +2173,21 @@ fn interrupt_rebase(
 fn restack_retry_does_not_treat_an_amended_unrebased_topic_as_replayed() {
     let (repo, _, _) = restack_fixture(false);
     git(&repo.main, ["reset", "--hard", "HEAD^"]);
-    let target = git_output(&repo.main, ["rev-parse", "HEAD"]);
     let input = serde_json::json!({"no_remove": true});
-    let failed = interrupt_rebase(&repo, &input, "--onto", false);
-    assert_eq!(failed.status.code(), Some(1));
-    assert_eq!(
-        assert_json_pure(&failed)["error"]["code"],
-        "merge.rebase_conflict"
-    );
-    let journal = merge_journal_path(&repo);
-    let pinned = fs::read(&journal).unwrap();
+    kill_during_rebase(&repo, &input, "--onto", false);
     git(
         &repo.linked,
         ["commit", "--amend", "-m", "new child subject"],
     );
-    let changed_topic = git_output(&repo.linked, ["rev-parse", "HEAD"]);
 
-    let retried = restack_request(&repo, &input);
-    assert_eq!(retried.status.code(), Some(1));
-    let value = assert_json_pure(&retried);
-    assert_eq!(value["error"]["code"], "merge.stale_plan", "{value}");
-    assert_eq!(value["effects"], serde_json::json!([]));
-    assert_eq!(git_output(&repo.main, ["rev-parse", "HEAD"]), target);
-    assert_eq!(
-        git_output(&repo.linked, ["rev-parse", "HEAD"]),
-        changed_topic
-    );
-    assert_eq!(fs::read(journal).unwrap(), pinned);
+    assert_stale_restack_retry(&repo, &input);
 }
 
 #[test]
 fn restack_retry_before_replay_uses_the_journaled_upstream() {
     let (repo, upstream, target) = restack_fixture(false);
     let request = serde_json::json!({"no_remove": true});
-    let interrupted = interrupt_rebase(&repo, &request, "--onto", false);
-    assert_eq!(interrupted.status.code(), Some(1));
-    let failure = assert_json_pure(&interrupted);
-    assert_eq!(failure["error"]["code"], "merge.rebase_conflict");
-    assert_eq!(failure["context"]["rebase_upstream"], upstream);
-    assert_eq!(merge_effect(&failure, "journal")["completed"], true);
-    assert_eq!(merge_effect(&failure, "rebase")["completed"], false);
+    kill_during_rebase(&repo, &request, "--onto", false);
     assert_eq!(git_output(&repo.linked, ["rev-parse", "HEAD^"]), upstream);
 
     // Replanning against this record would refuse the original child as diverged.
@@ -2153,12 +2210,7 @@ fn restack_retry_after_replay_does_not_restore_a_rewound_parents_commits() {
     git(&repo.main, ["reset", "--hard", "HEAD^"]);
     let target = git_output(&repo.main, ["rev-parse", "HEAD"]);
     let request = serde_json::json!({"no_remove": true});
-    let interrupted = interrupt_rebase(&repo, &request, "--onto", true);
-    assert_eq!(interrupted.status.code(), Some(1));
-    let failure = assert_json_pure(&interrupted);
-    assert_eq!(failure["error"]["code"], "merge.rebase_conflict");
-    assert_eq!(merge_effect(&failure, "rebase")["completed"], false);
-    assert_eq!(failure["context"]["rebase_upstream"], upstream);
+    kill_during_rebase(&repo, &request, "--onto", true);
     let replayed = git_output(&repo.linked, ["rev-parse", "HEAD"]);
     assert_eq!(git_output(&repo.linked, ["rev-parse", "HEAD^"]), target);
     assert_eq!(git_output(&repo.main, ["rev-parse", "HEAD"]), target);
@@ -2177,6 +2229,118 @@ fn restack_retry_after_replay_does_not_restore_a_rewound_parents_commits() {
         fs::read_to_string(repo.main.join("README.md")).unwrap(),
         "initial\n"
     );
+}
+
+#[test]
+fn restack_does_not_land_a_changed_result_of_a_proven_replay() {
+    let (repo, _, _) = restack_fixture(false);
+    let input = serde_json::json!({"no_remove": true});
+    kill_during_rebase(&repo, &input, "--onto", true);
+    commit_merge_file(&repo.linked, "extra.txt", "extra\n", "post-replay edit");
+
+    assert_stale_restack_retry(&repo, &input);
+}
+
+#[test]
+fn restack_retry_does_not_replay_again_after_a_completed_replay_is_reset() {
+    let (repo, _, _) = restack_fixture(false);
+    let input = serde_json::json!({"no_remove": true});
+    let original = git_output(&repo.linked, ["rev-parse", "HEAD"]);
+    kill_during_rebase(&repo, &input, "--onto", true);
+    git(&repo.linked, ["reset", "--hard", &original]);
+
+    assert_stale_restack_retry(&repo, &input);
+}
+
+#[test]
+fn restack_retry_recovers_a_completed_continue_without_replaying_or_replacing_hooks() {
+    for backend in ["merge", "apply"] {
+        let (repo, upstream, target) = restack_fixture(true);
+        git(&repo.main, ["config", "rebase.backend", backend]);
+        let hooks = repo.main.join(".git/hooks");
+        git(
+            &repo.main,
+            ["config", "core.hooksPath", hooks.to_str().unwrap()],
+        );
+        let hook = hooks.join("post-rewrite");
+        let marker = repo.temp.path().join("rewrites");
+        fs::write(
+            &hook,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$1\" >> {}\n",
+                shell_quote(&marker)
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(hook, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let input = serde_json::json!({"no_remove": true});
+        let failed = restack_request(&repo, &input);
+        assert_eq!(failed.status.code(), Some(1));
+        assert_eq!(
+            assert_json_pure(&failed)["error"]["code"],
+            "merge.rebase_conflict"
+        );
+        record_feature_parent(&repo, "deleted-parent", &target);
+        fs::write(repo.linked.join("README.md"), "resolved child\n").unwrap();
+        git(&repo.linked, ["add", "README.md"]);
+
+        kill_during_rebase(&repo, &input, "--continue", false);
+        assert!(!marker.exists());
+        kill_during_rebase(&repo, &input, "--continue", true);
+        let replayed = git_output(&repo.linked, ["rev-parse", "HEAD"]);
+        assert_eq!(git_output(&repo.main, ["rev-parse", "HEAD"]), target);
+
+        let retried = restack_request(&repo, &input);
+        assert!(retried.status.success(), "{backend}: {retried:?}");
+        let result = assert_json_pure(&retried);
+        assert_eq!(result["context"]["initial"]["rebase_upstream"], upstream);
+        assert_eq!(merge_effect(&result, "rebase")["attempted"], false);
+        assert_eq!(git_output(&repo.main, ["rev-parse", "HEAD"]), replayed);
+        assert_eq!(git_output(&repo.main, ["rev-parse", "HEAD^"]), target);
+        assert_eq!(
+            fs::read_to_string(repo.main.join("README.md")).unwrap(),
+            "resolved child\n"
+        );
+        assert_eq!(fs::read_to_string(marker).unwrap(), "rebase\n");
+    }
+}
+
+#[test]
+fn restack_retry_does_not_infer_completion_from_a_manual_continue() {
+    let (repo, _, _) = restack_fixture(true);
+    let input = serde_json::json!({"no_remove": true});
+    let failed = restack_request(&repo, &input);
+    assert_eq!(failed.status.code(), Some(1));
+    assert_eq!(
+        assert_json_pure(&failed)["error"]["code"],
+        "merge.rebase_conflict"
+    );
+    fs::write(repo.linked.join("README.md"), "resolved child\n").unwrap();
+    git(&repo.linked, ["add", "README.md"]);
+    let continued = Command::new("git")
+        .args(["rebase", "--continue"])
+        .current_dir(&repo.linked)
+        .env("GIT_EDITOR", "true")
+        .output()
+        .unwrap();
+    assert!(continued.status.success(), "{continued:?}");
+
+    assert_stale_restack_retry(&repo, &input);
+}
+
+#[test]
+fn restack_retry_refuses_an_older_v3_journal_without_a_pinned_target_commit() {
+    let (repo, _, _) = restack_fixture(false);
+    let input = serde_json::json!({"no_remove": true});
+    kill_during_rebase(&repo, &input, "--onto", false);
+    let path = merge_journal_path(&repo);
+    let mut journal: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    assert_eq!(journal["version"], 3);
+    journal.as_object_mut().unwrap().remove("restack").unwrap();
+    fs::write(&path, serde_json::to_vec(&journal).unwrap()).unwrap();
+
+    assert_stale_restack_retry(&repo, &input);
 }
 
 #[test]
@@ -2292,7 +2456,7 @@ fn restack_into_grandparent_keeps_the_unlanded_parents_commits() {
 
 #[test]
 fn restack_legacy_journals_resume_with_an_ordinary_rebase() {
-    for version in [1, 2] {
+    for version in [1, 2, 3] {
         let repo = Repository::new();
         commit_merge_file(
             &repo.linked,
@@ -2305,7 +2469,8 @@ fn restack_legacy_journals_resume_with_an_ordinary_rebase() {
         commit_merge_file(&repo.main, "target.txt", "new parent\n", "amended parent");
         let target = git_output(&repo.main, ["rev-parse", "HEAD"]);
         let input = serde_json::json!({"no_squash": true, "no_remove": true});
-        let initial = interrupt_rebase(&repo, &input, "main", false);
+        let (_bin, path, real_git) = failing_git("rebase", "main");
+        let initial = merge_request_with_git(&repo, &input, &path, &real_git);
         assert_eq!(initial.status.code(), Some(1));
         assert_eq!(
             assert_json_pure(&initial)["error"]["code"],
@@ -2316,13 +2481,15 @@ fn restack_legacy_journals_resume_with_an_ordinary_rebase() {
             serde_json::from_slice(&fs::read(&journal_path).unwrap()).unwrap();
         assert_eq!(journal["version"], 3);
         journal["version"] = serde_json::json!(version);
-        for field in [
-            "into",
-            "target_source",
-            "rebase_upstream",
-            "pre_rebase_source_tip",
-        ] {
-            journal.as_object_mut().unwrap().remove(field);
+        if version < 3 {
+            for field in [
+                "into",
+                "target_source",
+                "rebase_upstream",
+                "pre_rebase_source_tip",
+            ] {
+                journal.as_object_mut().unwrap().remove(field);
+            }
         }
         if version == 1 {
             journal["topic_path"] = journal["topic_path"]["display"].clone();
@@ -3361,6 +3528,15 @@ fn succeeding_then_failing_git(first: &str, second: &str) -> (TempDir, String, P
 }
 
 fn injected_git(first: &str, second: &str, run_before_failure: bool) -> (TempDir, String, PathBuf) {
+    let injected = if run_before_failure {
+        "\"$REAL_GIT\" \"$@\" || exit $?; printf 'injected post-success failure\\n' >&2; exit 91"
+    } else {
+        "printf 'injected git failure\\n' >&2; exit 91"
+    };
+    git_with_injection(first, second, injected)
+}
+
+fn git_with_injection(first: &str, second: &str, injected: &str) -> (TempDir, String, PathBuf) {
     let real_git = PathBuf::from(
         String::from_utf8(Command::new("which").arg("git").output().unwrap().stdout)
             .unwrap()
@@ -3368,11 +3544,6 @@ fn injected_git(first: &str, second: &str, run_before_failure: bool) -> (TempDir
     );
     let bin = tempfile::tempdir().unwrap();
     let wrapper = bin.path().join("git");
-    let injected = if run_before_failure {
-        "\"$REAL_GIT\" \"$@\" || exit $?; printf 'injected post-success failure\\n' >&2; exit 91"
-    } else {
-        "printf 'injected git failure\\n' >&2; exit 91"
-    };
     fs::write(
         &wrapper,
         format!(
