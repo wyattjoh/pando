@@ -1475,7 +1475,18 @@ pub(crate) fn execute_prepared(
                 skipped.join(", ")
             ));
         }
-        drop(observations.finish());
+        for observation in observations.finish() {
+            if let setup::Observation::IncludedAbsolutePathWarnings(paths) = observation {
+                let _ = ui::warning(format!(
+                    "Cloned {} may still reference the source worktree path",
+                    paths
+                        .iter()
+                        .map(|path| path.display().to_string())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ));
+            }
+        }
         return outcome;
     }
     let mut observations = if delivery == Delivery::Human {

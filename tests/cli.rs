@@ -10338,6 +10338,179 @@ fn create_copies_ignored_files_selected_by_worktreeinclude() {
 }
 
 #[test]
+fn create_keeps_partially_ignored_directories_at_file_granularity() {
+    let repo = Repository::new();
+    fs::write(repo.main.join(".gitignore"), "mixed/ignored.txt\n").unwrap();
+    fs::write(repo.main.join(".worktreeinclude"), "mixed/\n").unwrap();
+    fs::create_dir_all(repo.main.join("mixed")).unwrap();
+    fs::write(repo.main.join("mixed/tracked.txt"), "tracked\n").unwrap();
+    git(&repo.main, ["add", "mixed/tracked.txt"]);
+    git(&repo.main, ["commit", "-m", "track mixed file"]);
+    fs::write(repo.main.join("mixed/ignored.txt"), "ignored\n").unwrap();
+    let root = repo.temp.path().join("created");
+    let xdg = config_home_with_root(&root);
+
+    let output = create_command(
+        &repo,
+        &xdg,
+        &["create", "topic/partial", "--output", "json"],
+    );
+
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let value = assert_json_pure(&output);
+    let effect = value["effects"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|effect| effect["action"] == "copy_included_files")
+        .unwrap();
+    assert_eq!(effect["details"]["cloned"], serde_json::json!([]));
+    assert_eq!(effect["details"]["skipped"], serde_json::json!([]));
+    assert_eq!(effect["details"]["copied"], 1);
+    assert_eq!(
+        fs::read_to_string(root.join("topic/partial/mixed/ignored.txt")).unwrap(),
+        "ignored\n"
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("topic/partial/mixed/tracked.txt")).unwrap(),
+        "tracked\n"
+    );
+}
+
+#[test]
+fn create_excludes_nested_repositories_inside_included_directories() {
+    let repo = Repository::new();
+    fs::write(repo.main.join(".gitignore"), "vendor/other-repository/\n").unwrap();
+    fs::write(
+        repo.main.join(".worktreeinclude"),
+        "vendor/other-repository/\n",
+    )
+    .unwrap();
+    fs::create_dir_all(repo.main.join("vendor")).unwrap();
+    fs::write(repo.main.join("vendor/keep.txt"), "tracked\n").unwrap();
+    git(&repo.main, ["add", "vendor/keep.txt"]);
+    git(&repo.main, ["commit", "-m", "track parent directory"]);
+    let nested = repo.main.join("vendor/other-repository");
+    fs::create_dir_all(&nested).unwrap();
+    git(&nested, ["init"]);
+    git(&nested, ["config", "user.email", "test@example.com"]);
+    git(&nested, ["config", "user.name", "Test"]);
+    fs::write(nested.join("nested.txt"), "do not copy\n").unwrap();
+    git(&nested, ["add", "nested.txt"]);
+    git(&nested, ["commit", "-m", "nested repository"]);
+    let root = repo.temp.path().join("created");
+    let xdg = config_home_with_root(&root);
+
+    let output = create_command(
+        &repo,
+        &xdg,
+        &["create", "topic/nested-repo", "--output", "json"],
+    );
+
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let value = assert_json_pure(&output);
+    let effect = value["effects"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|effect| effect["action"] == "copy_included_files")
+        .unwrap();
+    assert_eq!(effect["details"]["copied"], 0);
+    assert_eq!(effect["details"]["cloned"], serde_json::json!([]));
+    assert_eq!(effect["details"]["skipped"], serde_json::json!([]));
+    let destination = root.join("topic/nested-repo/vendor/other-repository");
+    assert!(!destination.exists());
+}
+
+#[test]
+fn absolute_path_markers_warn_after_clone_and_keep_cloned_content() {
+    let repo = Repository::new();
+    let supports_clone = volume_supports_clone(repo.temp.path());
+    fs::write(repo.main.join(".gitignore"), "cache/\n").unwrap();
+    fs::write(repo.main.join(".worktreeinclude"), "cache/\n").unwrap();
+    fs::create_dir_all(repo.main.join("cache")).unwrap();
+    fs::write(repo.main.join("cache/pyvenv.cfg"), "home = /source\n").unwrap();
+    fs::write(
+        repo.main.join("cache/CMakeCache.txt"),
+        "CMAKE_HOME_DIRECTORY=/source\n",
+    )
+    .unwrap();
+    fs::write(repo.main.join("cache/payload"), "warm\n").unwrap();
+    let root = repo.temp.path().join("created");
+    let xdg = config_home_with_root(&root);
+
+    let human = create_command(&repo, &xdg, &["create", "topic/path-warning-human"]);
+    assert!(
+        human.status.success(),
+        "{}",
+        String::from_utf8_lossy(&human.stderr)
+    );
+    assert_eq!(
+        human.stdout,
+        format!(
+            "{}\n",
+            root.join("topic/path-warning-human")
+                .canonicalize()
+                .unwrap()
+                .display()
+        )
+        .as_bytes()
+    );
+    let human_stderr = String::from_utf8_lossy(&human.stderr);
+    let machine = create_command(
+        &repo,
+        &xdg,
+        &["create", "topic/path-warning-json", "--output", "json"],
+    );
+    assert!(machine.status.success());
+    let value = assert_json_pure(&machine);
+    let effect = value["effects"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|effect| effect["action"] == "copy_included_files")
+        .unwrap();
+
+    if supports_clone {
+        assert!(
+            human_stderr.contains("may still reference the source worktree path"),
+            "{human_stderr}; effect: {}",
+            value["effects"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|effect| effect["action"] == "copy_included_files")
+                .unwrap()
+        );
+        assert!(human_stderr.contains("cache"));
+        assert_eq!(effect["details"]["cloned"][0]["value"], "cache");
+        assert_eq!(
+            effect["details"]["absolute_path_warnings"][0]["value"],
+            "cache"
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("topic/path-warning-json/cache/payload")).unwrap(),
+            "warm\n"
+        );
+    } else {
+        assert!(human_stderr.contains("Skipped cloning cache"));
+        assert_eq!(
+            effect["details"]["skipped"][0]["reason"],
+            "clone_unsupported"
+        );
+        assert!(!root.join("topic/path-warning-json/cache").exists());
+    }
+}
+
+#[test]
 fn create_copies_included_files_from_the_invoking_worktree() {
     let repo = Repository::new();
     seed_worktreeinclude(&repo.linked);
@@ -10478,7 +10651,27 @@ fn volume_supports_clone(root: &Path) -> bool {
     supported
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "linux")]
+fn volume_supports_clone(root: &Path) -> bool {
+    use std::os::fd::AsRawFd;
+
+    let source = root.join("clone-probe-source");
+    let destination = root.join("clone-probe-destination");
+    fs::create_dir(&source).unwrap();
+    fs::write(source.join("marker"), "probe").unwrap();
+    fs::create_dir(&destination).unwrap();
+    let input = fs::File::open(source.join("marker")).unwrap();
+    let output = fs::File::create(destination.join("marker")).unwrap();
+    // SAFETY: both descriptors are valid for the duration of the FICLONE ioctl.
+    let supported =
+        unsafe { libc::ioctl(output.as_raw_fd(), 0x4004_9409_u64, input.as_raw_fd()) } == 0;
+    drop((input, output));
+    fs::remove_dir_all(source).unwrap();
+    fs::remove_dir_all(destination).unwrap();
+    supported
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 fn volume_supports_clone(_root: &Path) -> bool {
     false
 }

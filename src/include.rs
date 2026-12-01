@@ -401,7 +401,7 @@ mod tests {
         symlink("../outside", source.join("nested/link"))?;
 
         match clone_directory_with(&source, &destination, clonefile)? {
-            true => {
+            super::CloneResult::Cloned => {
                 assert_eq!(fs::read(destination.join("nested/file"))?, b"contents");
                 assert_eq!(
                     fs::metadata(destination.join("nested/file"))?
@@ -419,7 +419,8 @@ mod tests {
                     PathBuf::from("../outside")
                 );
             }
-            false => {
+            super::CloneResult::Skipped(reason) => {
+                assert_eq!(reason, "clone_unsupported");
                 assert!(!destination.exists());
                 assert_eq!(fs::read_dir(temp.path())?.count(), 1);
             }
