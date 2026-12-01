@@ -6,11 +6,11 @@
         "nixpkgs": "nixpkgs"
       },
       "locked": {
-        "lastModified": 1790532657,
-        "narHash": "sha256-dS6I4LRp51bQnpMgdVWe8vyAPpiPS1XkmXV2pjMzXE8=",
+        "lastModified": 1796087495,
+        "narHash": "sha256-832o3A7i0Ps8DD9dq1BEyoD655LTAXx4n3qQ4uVpwtw=",
         "ref": "refs/heads/main",
-        "rev": "7ab587b9a4a393973ae6f8d7584e84c94dd0a6fa",
-        "revCount": 58,
+        "rev": "255356c3905393959c021d3ee6eb6c6e2c28184a",
+        "revCount": 60,
         "type": "git",
         "url": "ssh://git@github.com/wyattjoh/devenv-agents.git"
       },
