@@ -356,6 +356,7 @@ pub const MERGE_ACTIONS: &[&str] = &[
     "squash",
     "pre_merge_hooks",
     "fast_forward_merge",
+    "reparent_children",
     "pre_remove_hooks",
     "remove_worktree",
     "destination",
@@ -537,7 +538,7 @@ struct MergePlan {
     pub needs_rebase: bool,
     pub(crate) squash: squash::Assessment,
     resuming_squash: bool,
-    integration_observed: bool,
+    integration: merge_machine::IntegrationRecovery,
     /// Typed lifecycle effects. Planning never attempts or completes one.
     effects: MergeEffects,
 }
@@ -1103,6 +1104,18 @@ fn plan_merge(
             {
                 preflight(PreflightFailureKind::StalePlan, STALE_RESTACK_TARGET)
             }
+            TargetError::Invalid(error)
+                if journal
+                    .as_ref()
+                    .is_some_and(|s| s.validated_source.is_some() || s.cleanup_pending) =>
+            {
+                preflight(
+                    PreflightFailureKind::StalePlan,
+                    format!(
+                        "{error:#}; restore the journaled target or reconcile the lifecycle journal"
+                    ),
+                )
+            }
             TargetError::Invalid(error) => preflight(
                 PreflightFailureKind::InvalidTarget,
                 format!("{error:#}; create the target branch locally with git branch <branch>"),
@@ -1145,52 +1158,24 @@ fn plan_merge(
     )?;
     let source_commit = merge_target.source_commit;
     let target_commit = merge_target.target_commit;
-    let mut integration_observed = false;
-    if let Some(state) = journal.as_ref() {
-        let validation_ancestry_observed = match (
-            state.validated_source.as_deref(),
-            state.validated_target.as_deref(),
-        ) {
-            (Some(validated_source), Some(validated_target))
-                if source_commit == validated_source && target_commit == validated_source =>
-            {
-                HistoryObservation::new(primary).is_ancestor(validated_target, validated_source)?
-            }
-            _ => true,
-        };
-        match merge_machine::integration_recovery(
-            state.validated_source.as_deref(),
-            state.validated_target.as_deref(),
+    let integration = match &journal {
+        Some(state)
+            if state.validated_source.is_some()
+                && snapshot.local_commit(&source) != Some(source_commit.as_str()) =>
+        {
+            merge_machine::IntegrationRecovery::StaleSource
+        }
+        Some(state) => state.observe_integration(
+            HistoryObservation::new(primary),
             &source_commit,
             &target_commit,
-            state.cleanup_pending,
-            validation_ancestry_observed,
-        ) {
-            merge_machine::IntegrationRecovery::Unvalidated
-            | merge_machine::IntegrationRecovery::Pending => {}
-            merge_machine::IntegrationRecovery::Completed => integration_observed = true,
-            merge_machine::IntegrationRecovery::StaleSource => {
-                return Err(preflight(
-                    PreflightFailureKind::StalePlan,
-                    "the journaled source changed after validation; restore it or reconcile the lifecycle journal",
-                ));
-            }
-            merge_machine::IntegrationRecovery::StaleValidationAncestry => {
-                return Err(preflight(
-                    PreflightFailureKind::StalePlan,
-                    "the journaled validation ancestry is no longer observable",
-                ));
-            }
-            merge_machine::IntegrationRecovery::StaleTarget => {
-                return Err(preflight(
-                    PreflightFailureKind::StalePlan,
-                    "the target changed after journaled validation; reconcile it before retrying",
-                ));
-            }
-        }
+        ),
+        None => merge_machine::IntegrationRecovery::Unvalidated,
+    };
+    if let Some(message) = integration.stale_reason() {
+        return Err(preflight(PreflightFailureKind::StalePlan, message));
     }
-    let cleanup_pending =
-        journal.as_ref().is_some_and(|state| state.cleanup_pending) || integration_observed;
+    let cleanup_pending = integration == merge_machine::IntegrationRecovery::Completed;
     let rebase_upstream = match &journal {
         Some(state) => state.rebase_upstream.clone(),
         None => plan_restack_upstream(
@@ -1210,7 +1195,7 @@ fn plan_merge(
             &source_commit,
             &target_commit,
             rebase_active,
-            integration_observed,
+            cleanup_pending,
         )?,
         (None, Some(_)) => true,
         (_, None) => false,
@@ -1322,7 +1307,18 @@ fn plan_merge(
         pre_remove_hooks_trusted,
     };
     let removes = policy.removes_topic(in_place);
-    let effects = planned_merge_effects(&context, &config, needs_rebase, removes);
+    let mut effects = planned_merge_effects(&context, &config, needs_rebase, removes);
+    if input.dry_run {
+        let children: Vec<_> = snapshot
+            .direct_children(&context.source_branch)
+            .map(|(branch, _, _)| ChildReparent {
+                branch,
+                from: &context.source_branch,
+                to: &context.target_branch,
+            })
+            .collect();
+        effects.reparent_children.details = reparent_details(!children.is_empty(), &children);
+    }
     Ok(MergePlan {
         _lease: lease,
         repository,
@@ -1332,7 +1328,7 @@ fn plan_merge(
         needs_rebase,
         squash,
         resuming_squash,
-        integration_observed,
+        integration,
         effects,
     })
 }
@@ -1344,6 +1340,7 @@ enum MergeAction {
     Squash,
     PreMergeHooks,
     FastForwardMerge,
+    ReparentChildren,
     PreRemoveHooks,
     RemoveWorktree,
     Destination,
@@ -1351,12 +1348,13 @@ enum MergeAction {
 }
 
 impl MergeAction {
-    const ORDERED: [Self; 9] = [
+    const ORDERED: [Self; 10] = [
         Self::Journal,
         Self::Rebase,
         Self::Squash,
         Self::PreMergeHooks,
         Self::FastForwardMerge,
+        Self::ReparentChildren,
         Self::PreRemoveHooks,
         Self::RemoveWorktree,
         Self::Destination,
@@ -1370,6 +1368,7 @@ impl MergeAction {
             Self::Squash => "squash",
             Self::PreMergeHooks => "pre_merge_hooks",
             Self::FastForwardMerge => "fast_forward_merge",
+            Self::ReparentChildren => "reparent_children",
             Self::PreRemoveHooks => "pre_remove_hooks",
             Self::RemoveWorktree => "remove_worktree",
             Self::Destination => "destination",
@@ -1402,6 +1401,7 @@ struct MergeEffects {
     squash: MergeEffectState,
     pre_merge_hooks: MergeEffectState,
     fast_forward_merge: MergeEffectState,
+    reparent_children: MergeEffectState,
     pre_remove_hooks: MergeEffectState,
     remove_worktree: MergeEffectState,
     destination: MergeEffectState,
@@ -1416,6 +1416,7 @@ impl MergeEffects {
             MergeAction::Squash => &self.squash,
             MergeAction::PreMergeHooks => &self.pre_merge_hooks,
             MergeAction::FastForwardMerge => &self.fast_forward_merge,
+            MergeAction::ReparentChildren => &self.reparent_children,
             MergeAction::PreRemoveHooks => &self.pre_remove_hooks,
             MergeAction::RemoveWorktree => &self.remove_worktree,
             MergeAction::Destination => &self.destination,
@@ -1430,6 +1431,7 @@ impl MergeEffects {
             MergeAction::Squash => &mut self.squash,
             MergeAction::PreMergeHooks => &mut self.pre_merge_hooks,
             MergeAction::FastForwardMerge => &mut self.fast_forward_merge,
+            MergeAction::ReparentChildren => &mut self.reparent_children,
             MergeAction::PreRemoveHooks => &mut self.pre_remove_hooks,
             MergeAction::RemoveWorktree => &mut self.remove_worktree,
             MergeAction::Destination => &mut self.destination,
@@ -1483,6 +1485,7 @@ fn planned_merge_effects(
         fast_forward_merge: MergeEffectState::planned(
             serde_json::json!({"applicable":!context.cleanup_pending}),
         ),
+        reparent_children: MergeEffectState::planned(reparent_details(false, &[])),
         pre_remove_hooks: MergeEffectState::planned(
             serde_json::json!({"applicable":removes,"trusted":context.pre_remove_hooks_trusted}),
         ),
@@ -1491,6 +1494,25 @@ fn planned_merge_effects(
             serde_json::json!({"applicable":removes,"path":context.target_worktree}),
         ),
         journal_cleanup: MergeEffectState::planned(serde_json::json!({"applicable":true})),
+    }
+}
+
+#[derive(Serialize)]
+struct ChildReparent<'a> {
+    branch: &'a str,
+    from: &'a str,
+    to: &'a str,
+}
+
+fn reparent_details(applicable: bool, children: &[ChildReparent<'_>]) -> serde_json::Value {
+    serde_json::json!({"applicable": applicable, "children": children})
+}
+
+const fn child_branch_label(count: usize) -> &'static str {
+    if count == 1 {
+        "child branch"
+    } else {
+        "child branches"
     }
 }
 
@@ -1521,6 +1543,36 @@ const STALE_RESTACK_TARGET: &str = "the target no longer matches the journaled r
 const UNPROVEN_RESTACK: &str = "Git does not show the journaled restack and replay sequence at the current topic; reconcile the topic and lifecycle journal before retrying";
 
 impl MergeJournal {
+    fn observe_integration(
+        &self,
+        history: HistoryObservation<'_>,
+        source_commit: &str,
+        target_commit: &str,
+    ) -> merge_machine::IntegrationRecovery {
+        let (source, target) = (
+            self.validated_source.as_deref(),
+            self.validated_target.as_deref(),
+        );
+        let ancestry_observed = match (source, target) {
+            (Some(candidate), Some(original_target))
+                if source_commit == candidate && target_commit == candidate =>
+            {
+                history
+                    .is_ancestor(original_target, candidate)
+                    .unwrap_or(false)
+            }
+            _ => false,
+        };
+        merge_machine::integration_recovery(
+            source,
+            target,
+            source_commit,
+            target_commit,
+            self.cleanup_pending,
+            ancestry_observed,
+        )
+    }
+
     fn owns_active_restack(&self, mutation: LifecycleMutation<'_>, head: &str) -> Result<bool> {
         let (Some(checkpoint), Some(original_tip), Some(parent_tip)) = (
             &self.restack,
@@ -2649,6 +2701,21 @@ pub fn merge_dry_run(input: &MergeInput) -> Result<()> {
             )
         })?;
     }
+    if let Some(children) = outcome
+        .effects
+        .iter()
+        .find(|effect| effect.action == MergeAction::ReparentChildren.name())
+        .and_then(|effect| effect.details.as_ref())
+        .and_then(|details| details["children"].as_array())
+        .filter(|children| !children.is_empty())
+    {
+        let count = children.len();
+        ui::info(format!(
+            "Would reparent {count} {} to {}.",
+            child_branch_label(count),
+            context.target_branch,
+        ))?;
+    }
     let follow_up = if context.in_place {
         format!(
             " and switch the primary worktree to {}",
@@ -2789,14 +2856,7 @@ fn merge_machine_snapshot(
         journaled: plan.context.journaled || effects.completed(MergeAction::Journal),
         needs_rebase: plan.needs_rebase || plan.context.rebase_active,
         squash,
-        cleanup_pending: state.cleanup_pending,
-        integration: if plan.integration_observed {
-            merge_machine::IntegrationRecovery::Completed
-        } else if state.validated_source.is_some() && state.validated_target.is_some() {
-            merge_machine::IntegrationRecovery::Pending
-        } else {
-            merge_machine::IntegrationRecovery::Unvalidated
-        },
+        integration: plan.integration,
         removes_topic: plan.context.policy.removes_topic(plan.context.in_place),
         stage_all: matches!(changes, journaled_merge::ChangePolicy::IncludeAll),
     }
@@ -3257,12 +3317,80 @@ fn run_integration_step(
     .map_err(|error| DriverStepFailure::new(MergeExecutionFailureKind::Integration, error))?;
     push_merge_diagnostic(diagnostics, "integration", "stderr", transcript.as_bytes());
     effects.mark(MergeAction::FastForwardMerge, true, true);
-    if plan.context.policy.removes_topic(plan.context.in_place) {
-        state.cleanup_pending = true;
-        write_journal(&plan.repository.common_dir, state)
-            .map_err(|error| DriverStepFailure::new(MergeExecutionFailureKind::Journal, error))?;
+    state.cleanup_pending = true;
+    write_journal(&plan.repository.common_dir, state)
+        .map_err(|error| DriverStepFailure::new(MergeExecutionFailureKind::Journal, error))
+}
+
+fn run_reparent_step(
+    plan: &MergePlan,
+    state: &MergeJournal,
+    effects: &mut MergeEffects,
+    observations: &mut journaled_merge::Observations,
+) -> std::result::Result<(), DriverStepFailure> {
+    // Observe again after potential hooks and history rewrites. Only the
+    // branches that still name the landed source may be changed.
+    let snapshot = Snapshot::observe(&plan.repository)
+        .map_err(|error| DriverStepFailure::new(MergeExecutionFailureKind::Cleanup, error))?;
+    let history = HistoryObservation::new(&plan.target_worktree);
+    let (source, target) = (&state.source_branch, &state.target_branch);
+    let proved = snapshot
+        .local_commit(source)
+        .zip(snapshot.local_commit(target))
+        .is_some_and(|(source_commit, target_commit)| {
+            state.observe_integration(history, source_commit, target_commit)
+                == merge_machine::IntegrationRecovery::Completed
+        });
+    if !proved {
+        return Err(DriverStepFailure::new(
+            MergeExecutionFailureKind::StalePlan,
+            "source, target, or validation ancestry changed after integration; reconcile the lifecycle journal before retrying",
+        ));
     }
-    Ok(())
+    let children: Vec<_> = snapshot.direct_children(source).collect();
+    if children.is_empty() {
+        return Ok(());
+    }
+    let mutation = git::WorktreeMutation::new(&plan.target_worktree);
+    let mut rewritten = Vec::new();
+    effects.mark(MergeAction::ReparentChildren, true, false);
+    let count = children.len();
+    let label = child_branch_label(count);
+    let result = observe_merge_action(
+        observations,
+        &format!("Reparenting {count} {label} to {target}..."),
+        &format!("Reparented {count} {label} to {target}"),
+        "Failed to reparent child branches",
+        || {
+            for (branch, commit, record) in children {
+                let tip = match state.pre_rebase_source_tip.as_deref() {
+                    Some(tip)
+                        if record.tip.as_deref() != Some(tip)
+                            && history.is_ancestor(tip, commit).with_context(|| {
+                                format!(
+                                    "cannot verify the landed topic's old tip for child {branch:?}"
+                                )
+                            })? =>
+                    {
+                        Some(tip)
+                    }
+                    _ => None,
+                };
+                mutation.reparent(branch, target, tip).with_context(|| {
+                    format!("failed to reparent branch {branch:?} from {source:?} to {target:?}")
+                })?;
+                rewritten.push(ChildReparent {
+                    branch,
+                    from: source,
+                    to: target,
+                });
+            }
+            Ok(())
+        },
+    );
+    effects.reparent_children.details = reparent_details(true, &rewritten);
+    effects.mark(MergeAction::ReparentChildren, true, result.is_ok());
+    result.map_err(|error| DriverStepFailure::new(MergeExecutionFailureKind::Cleanup, error))
 }
 
 fn execution_failure(
@@ -3275,6 +3403,7 @@ fn execution_failure(
 ) -> MergeExecutionOutcome {
     let mut context = plan.context.clone();
     context.phase = phase;
+    context.cleanup_pending |= effects.completed(MergeAction::FastForwardMerge);
     context.journaled = effects.completed(MergeAction::Journal) || plan.context.journaled;
     MergeExecutionOutcome {
         context,
@@ -3478,14 +3607,17 @@ fn execute_merge(
                     ),
                     merge_machine::Step::RecordObservedIntegration => {
                         effects.mark(MergeAction::FastForwardMerge, false, true);
-                        if plan.context.policy.removes_topic(plan.context.in_place) {
+                        if state.cleanup_pending {
+                            Ok(())
+                        } else {
                             state.cleanup_pending = true;
                             write_journal(&plan.repository.common_dir, &state).map_err(|error| {
                                 DriverStepFailure::new(MergeExecutionFailureKind::Journal, error)
                             })
-                        } else {
-                            Ok(())
                         }
+                    }
+                    merge_machine::Step::ReparentChildren => {
+                        run_reparent_step(plan, &state, &mut effects, observations)
                     }
                     merge_machine::Step::Cleanup => {
                         let outcome = execute_merge_cleanup(

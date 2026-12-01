@@ -304,8 +304,10 @@ fallback. `merge.parent_unavailable` tells you how to override or unset a
 broken record. When merging into a rewritten parent, Pando restacks only the
 topic's own commits. See the [merge reference](references/commands/lifecycle.md#restacking)
 for the dry-run preview and recovery from `merge.parent_tip_diverged`.
-Use `--into <target>` if the parent was squash-merged on the forge; Pando does
-not detect that event.
+A parent landed by `pando merge` re-points its direct children to the landing
+target (`reparent_children` in JSON). If the parent was squash-merged on the
+forge, Pando cannot detect it; use `--into <target>` to choose the landing
+branch explicitly.
 
 `merge` collapses the topic into one commit after any rebase and before the
 fast-forward, generating that commit's message. Human mode prints the message

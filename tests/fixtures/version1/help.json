@@ -2804,6 +2804,7 @@
         "squash",
         "pre_merge_hooks",
         "fast_forward_merge",
+        "reparent_children",
         "pre_remove_hooks",
         "remove_worktree",
         "destination",

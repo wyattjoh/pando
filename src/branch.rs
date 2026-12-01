@@ -152,6 +152,20 @@ impl<'repository> Snapshot<'repository> {
         self.parents.get(topic)
     }
 
+    /// Local children and their pinned Git identities, in ref order. Stray
+    /// config for deleted branches and tip-only records are not children.
+    pub(crate) fn direct_children(
+        &self,
+        parent: &str,
+    ) -> impl Iterator<Item = (&str, &str, &BranchParent)> {
+        self.local.iter().filter_map(move |branch| {
+            let record = self
+                .parent_record(branch)
+                .filter(|record| record.branch == parent)?;
+            Some((branch.as_str(), self.local_commit(branch)?, record))
+        })
+    }
+
     /// Selects a target name and reports where it came from, before command-specific validation.
     pub(crate) fn select_target(
         &self,

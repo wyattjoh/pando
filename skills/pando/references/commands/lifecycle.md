@@ -238,6 +238,21 @@ pick with no resulting commit). An older V3 journal without replay evidence
 still decodes, but an unvalidated restack needs manual reconciliation. V1
 and V2 journals keep the ordinary rebase.
 
+### Re-pointing children after landing
+
+After a proven fast-forward and before removal, Pando re-points direct local
+children of the landed topic to its target, including with `--no-remove` and
+in-place merges. A child's recorded tip advances to the journaled pre-rebase
+topic tip only if that commit is an ancestor of the child. Otherwise the old
+tip stays unchanged. V1 and V2 journals have no pre-rebase tip to use.
+
+`reparent_children` reports `details.children` as `{branch, from, to}` entries:
+planned changes in a dry run, successful rewrites in an execution (including
+a partially failed one). A write failure is `merge.cleanup_failed`; the topic
+remains. Use `merge.retry` or repeat the same command and flags. The retry
+skips children that already point away from the landed topic and does not
+repeat integration.
+
 ### Retry and recovery
 
 Crash-recoverable and safe to re-invoke: before its first Git mutation,
@@ -281,4 +296,4 @@ invocations above are marked **(inferred)**.
 
 ## Structured JSON contract
 
-Agents use request mode. `remove` input contains `branches` and `dry_run`. Force is an argv-only authorization: pass `--force` explicitly after user approval. Never put `force` in the request document. Before any selected target is mutated, `remove` evaluates every target's `pre-remove` hooks through the shared trust policy. An untrusted target returns `trust.approval_required` with `context.approval` (`phase`, ordered named `commands`, repository identity, and command identity), the target branch/path, and an interactive `pando remove <branch>` recovery step. `merge` input contains optional `into`, `no_rebase`, `no_remove`, `no_squash`, and `dry_run`; squashing is on by default in JSON exactly as it is for humans. Request mode rejects mixed command arguments and flags. Exact-leaf removal help includes the runtime `dry_run`/`removed` result schema. Results distinguish dry runs, no-ops, removals, retained topics, in-place merges (`plan: "in_place"`, context `in_place: true`), and completed cleanup. Effects identify hook, Git, destination, and journal actions. Merge cleanup reports `pre_remove_hooks`, `remove_worktree`, `destination`, and `journal_cleanup` independently, while the `squash` effect details carry `applicable`, `commits`, and `trusted`; failures use stable codes with diagnostics and recovery context. Squash-generator stdout and stderr are independently bounded at 64 KiB; overflow fails before validation hooks, fast-forward integration, or removal. **The generated squash message is not part of `result`** — the structured response reports the lifecycle outcome, not the commit's content. It reaches JSON only through the captured `merge` stderr diagnostic. When you need the message itself, read it back from Git with `git log -1 --format=%B <target-branch>`. Dry runs execute no hooks or mutations. Exact-leaf JSON help exposes runtime schemas and the error/action catalogs.
+Agents use request mode. `remove` input contains `branches` and `dry_run`. Force is an argv-only authorization: pass `--force` explicitly after user approval. Never put `force` in the request document. Before any selected target is mutated, `remove` evaluates every target's `pre-remove` hooks through the shared trust policy. An untrusted target returns `trust.approval_required` with `context.approval` (`phase`, ordered named `commands`, repository identity, and command identity), the target branch/path, and an interactive `pando remove <branch>` recovery step. `merge` input contains optional `into`, `no_rebase`, `no_remove`, `no_squash`, and `dry_run`; squashing is on by default in JSON exactly as it is for humans. Request mode rejects mixed command arguments and flags. Exact-leaf removal help includes the runtime `dry_run`/`removed` result schema. Results distinguish dry runs, no-ops, removals, retained topics, in-place merges (`plan: "in_place"`, context `in_place: true`), and completed cleanup. Effects identify hook, Git, destination, and journal actions. Merge cleanup reports `reparent_children`, `pre_remove_hooks`, `remove_worktree`, `destination`, and `journal_cleanup` independently, while the `squash` effect details carry `applicable`, `commits`, and `trusted`; failures use stable codes with diagnostics and recovery context. Squash-generator stdout and stderr are independently bounded at 64 KiB; overflow fails before validation hooks, fast-forward integration, or removal. **The generated squash message is not part of `result`** — the structured response reports the lifecycle outcome, not the commit's content. It reaches JSON only through the captured `merge` stderr diagnostic. When you need the message itself, read it back from Git with `git log -1 --format=%B <target-branch>`. Dry runs execute no hooks or mutations. Exact-leaf JSON help exposes runtime schemas and the error/action catalogs.

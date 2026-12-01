@@ -15,8 +15,29 @@ pub(super) enum IntegrationRecovery {
     Pending,
     Completed,
     StaleSource,
+    MissingValidation,
     StaleValidationAncestry,
     StaleTarget,
+}
+
+impl IntegrationRecovery {
+    pub(super) const fn stale_reason(self) -> Option<&'static str> {
+        match self {
+            Self::StaleSource => Some(
+                "the journaled source changed after validation; restore it or reconcile the lifecycle journal",
+            ),
+            Self::MissingValidation => Some(
+                "cleanup is marked pending without a journaled validation pair; reconcile the lifecycle journal before retrying",
+            ),
+            Self::StaleValidationAncestry => {
+                Some("the journaled validation ancestry is no longer observable")
+            }
+            Self::StaleTarget => {
+                Some("the target changed after journaled validation; reconcile it before retrying")
+            }
+            Self::Unvalidated | Self::Pending | Self::Completed => None,
+        }
+    }
 }
 
 pub(super) fn integration_recovery(
@@ -29,7 +50,11 @@ pub(super) fn integration_recovery(
 ) -> IntegrationRecovery {
     let (Some(validated_source), Some(validated_target)) = (validated_source, validated_target)
     else {
-        return IntegrationRecovery::Unvalidated;
+        return if cleanup_pending {
+            IntegrationRecovery::MissingValidation
+        } else {
+            IntegrationRecovery::Unvalidated
+        };
     };
     if source_commit != validated_source {
         return IntegrationRecovery::StaleSource;
@@ -53,7 +78,6 @@ pub(super) struct Snapshot {
     pub(super) journaled: bool,
     pub(super) needs_rebase: bool,
     pub(super) squash: SquashResumeState,
-    pub(super) cleanup_pending: bool,
     pub(super) integration: IntegrationRecovery,
     pub(super) removes_topic: bool,
     pub(super) stage_all: bool,
@@ -69,6 +93,7 @@ pub(super) enum Step {
     Validation,
     Integration,
     RecordObservedIntegration,
+    ReparentChildren,
     Cleanup,
     FinishRetained,
 }
@@ -81,7 +106,7 @@ impl Step {
             Self::Squash => MergePhase::Squash,
             Self::Validation => MergePhase::Validation,
             Self::Integration | Self::RecordObservedIntegration => MergePhase::Integration,
-            Self::Cleanup => MergePhase::Cleanup,
+            Self::ReparentChildren | Self::Cleanup => MergePhase::Cleanup,
             Self::FinishRetained => MergePhase::Complete,
         }
     }
@@ -145,34 +170,21 @@ pub(super) fn transition(snapshot: Snapshot, result: StepResult) -> Instruction 
             Step::StageAfterRebase => after_rebase(snapshot),
             Step::Squash => Instruction::Run(Step::Validation),
             Step::Validation => Instruction::Run(Step::Integration),
-            Step::Integration | Step::RecordObservedIntegration => after_integration(snapshot),
+            Step::Integration | Step::RecordObservedIntegration => {
+                Instruction::Run(Step::ReparentChildren)
+            }
+            Step::ReparentChildren => finish_cleanup(snapshot),
             Step::Cleanup | Step::FinishRetained => Instruction::ExitSuccess,
         },
     }
 }
 
 fn initial_instruction(snapshot: Snapshot) -> Instruction {
-    match snapshot.integration {
-        IntegrationRecovery::Completed => {
-            return Instruction::Run(Step::RecordObservedIntegration);
-        }
-        IntegrationRecovery::StaleSource => {
-            return stale_recovery(
-                "the journaled source changed after validation; restore it or reconcile the lifecycle journal",
-            );
-        }
-        IntegrationRecovery::StaleValidationAncestry => {
-            return stale_recovery("the journaled validation ancestry is no longer observable");
-        }
-        IntegrationRecovery::StaleTarget => {
-            return stale_recovery(
-                "the target changed after journaled validation; reconcile it before retrying",
-            );
-        }
-        IntegrationRecovery::Unvalidated | IntegrationRecovery::Pending => {}
+    if snapshot.integration == IntegrationRecovery::Completed {
+        return Instruction::Run(Step::RecordObservedIntegration);
     }
-    if snapshot.cleanup_pending {
-        return after_integration(snapshot);
+    if let Some(message) = snapshot.integration.stale_reason() {
+        return stale_recovery(message);
     }
     if !snapshot.journaled {
         return Instruction::Run(Step::PersistJournal);
@@ -209,7 +221,7 @@ fn after_rebase(snapshot: Snapshot) -> Instruction {
     }
 }
 
-fn after_integration(snapshot: Snapshot) -> Instruction {
+fn finish_cleanup(snapshot: Snapshot) -> Instruction {
     if snapshot.removes_topic {
         Instruction::Run(Step::Cleanup)
     } else {
@@ -230,7 +242,6 @@ mod tests {
             journaled: false,
             needs_rebase: true,
             squash: SquashResumeState::NotStarted,
-            cleanup_pending: false,
             integration: IntegrationRecovery::Unvalidated,
             removes_topic: true,
             stage_all: false,
@@ -246,6 +257,7 @@ mod tests {
             Step::Squash,
             Step::Validation,
             Step::Integration,
+            Step::ReparentChildren,
             Step::Cleanup,
         ];
         let mut result = StepResult::Start;
@@ -293,11 +305,18 @@ mod tests {
             journaled: true,
             needs_rebase: false,
             squash: SquashResumeState::Completed,
-            cleanup_pending: true,
+            integration: IntegrationRecovery::Completed,
             ..snapshot()
         };
         assert_eq!(
-            transition(cleanup, StepResult::Start),
+            transition(
+                cleanup,
+                StepResult::Completed(Step::RecordObservedIntegration)
+            ),
+            Instruction::Run(Step::ReparentChildren)
+        );
+        assert_eq!(
+            transition(cleanup, StepResult::Completed(Step::ReparentChildren)),
             Instruction::Run(Step::Cleanup)
         );
     }
@@ -390,6 +409,10 @@ mod tests {
             (
                 IntegrationRecovery::StaleSource,
                 "the journaled source changed after validation; restore it or reconcile the lifecycle journal",
+            ),
+            (
+                IntegrationRecovery::MissingValidation,
+                "cleanup is marked pending without a journaled validation pair; reconcile the lifecycle journal before retrying",
             ),
             (
                 IntegrationRecovery::StaleValidationAncestry,

@@ -338,16 +338,23 @@ impl<'cwd> WorktreeMutation<'cwd> {
 
     /// Records the pinned start of a branch before publishing its parent name.
     pub(crate) fn record_parent(self, branch: &str, parent: &str, tip: &str) -> Result<()> {
+        self.reparent(branch, parent, Some(tip))
+    }
+
+    /// Rewrites the parent while preserving the existing tip unless refined.
+    /// Publish the name last so an interrupted rewrite remains retryable.
+    pub(crate) fn reparent(self, branch: &str, parent: &str, tip: Option<&str>) -> Result<()> {
         let [tip_key, parent_key] = branch_parent_config_keys(branch);
-        for (key, value) in [(tip_key, tip), (parent_key, parent)] {
-            let output = run_git(
-                self.cwd,
-                ["config", "--local", "--replace-all", &key, value],
-            )
-            .with_context(|| format!("failed to start Git while setting {key}"))?;
-            ensure_success(&output, &format!("setting {key}"))?;
+        if let Some(tip) = tip {
+            self.set_parent_config(&tip_key, tip)?;
         }
-        Ok(())
+        self.set_parent_config(&parent_key, parent)
+    }
+
+    fn set_parent_config(self, key: &str, value: &str) -> Result<()> {
+        let output = run_git(self.cwd, ["config", "--local", "--replace-all", key, value])
+            .with_context(|| format!("failed to start Git while setting {key}"))?;
+        ensure_success(&output, &format!("setting {key}"))
     }
 
     /// Removes a registered worktree while retaining its branch.
